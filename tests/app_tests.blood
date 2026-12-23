@@ -1,0 +1,367 @@
+/// End-to-end CLI tests with stubbed HTTP and captured stdio.
+namespace sherlock.app
+
+priv fn add_update_route() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        http.Method.Get,
+        http.StubMatch.Url { url: sherlock.sources.LATEST_RELEASE_URL },
+        200u16,
+        r#"{"tag_name":"v0.1.0","html_url":"https://example.test"}"#,
+    ))
+}
+
+test "version and help exit zero without touching the network" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        assert run(["--version"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "Sherlock v0.1.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--help"]) == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("usage: sherlock")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--man"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(".TH SHERLOCK-BLOOD 1")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--completion", "bash"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("complete -F _sherlock_blood sherlock")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "missing usernames and invalid timeout fail with exit code 1" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        assert run(["--local"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("USERNAMES")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["--local", "--timeout", "nope", "alice"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Invalid timeout value")
+    }
+}
+
+test "localized search prints result and writes txt and csv reports" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        let td = std.r#test.TempDir.with_prefix("sherlock-app")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let folder = std.r#test.TempDir.path(td)
+        assert run([
+            "--local",
+            "--no-color",
+            "--site",
+            "GitHub",
+            "--print-all",
+            "--txt",
+            "--csv",
+            "--html",
+            "--filename-prefix",
+            "pre_",
+            "--folderoutput",
+            folder.clone(),
+            "alice",
+        ]) == 0u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("[*] Checking username alice on 1 target:")
+        assert stdout.contains("[+] GitHub: https://www.github.com/alice")
+        assert stdout.contains("Search completed with 1 results")
+        assert !stdout.contains("Go deeper than a username")
+        assert !stdout.contains("osintsearch.org")
+        let txt = std.sys.Fs.read_text(std.path.join(folder, "pre_alice.txt"))?
+        assert txt == "https://www.github.com/alice\nTotal Websites Username Detected On : 1\n"
+        let csv = std.sys.Fs.read_text(std.path.join(folder, "pre_alice.csv"))?
+        assert csv.contains("alice,GitHub,https://www.github.com/,https://www.github.com/alice,Claimed,200,")
+        let html = std.sys.Fs.read_text(std.path.join(folder, "pre_alice.html"))?
+        assert html.contains("<!doctype html>")
+        assert html.contains("GitHub")
+        assert html.contains("data-status=\"Claimed\"")
+    }
+}
+
+test "all-failed probe prints warning and keeps exit zero" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/alice" },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+        ))
+        assert run(["--local", "--no-color", "--site", "GitHub", "alice"]) == 0u8
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("Warning: all 1 site queries failed")
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("Search completed with 0 results")
+    }
+}
+
+test "misspelled site exits 1 and suggests GitHub" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        assert run(["--local", "--no-color", "--site", "GitHbu", "alice"]) == 1u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("Error: Desired sites not found")
+        assert stdout.contains("Did you mean 'GitHub'?")
+    }
+}
+
+test "input file feeds usernames and wildcard expansion reaches stub" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Any,
+            http.StubReply.Ok { status: 404u16 },
+        ))
+        let td = std.r#test.TempDir.with_prefix("sherlock-input")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let input = std.path.join(std.r#test.TempDir.path(td), "users.txt")
+        std.sys.write_text(input, "# comment\nbob\n\nalice\n")?
+        assert run([
+            "--local",
+            "--no-color",
+            "--site",
+            "GitHub",
+            "--input-file",
+            input,
+            "carol",
+        ]) == 0u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("Checking username carol on")
+        assert stdout.contains("Checking username bob on")
+        assert stdout.contains("Checking username alice on")
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "stdin input file works with dash" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Any,
+            http.StubReply.Ok { status: 404u16 },
+        ))
+        std.sys.Stdio.Capture.feed_text("bob\n# skip\n\n")
+        assert run(["--local", "--no-color", "--site", "GitHub", "--input-file", "-"]) == 0u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("Checking username bob on")
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "structured JSON, JSONL and quiet output" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        assert run(["--local", "--site", "GitHub", "--format", "json", "alice"]) == 0u8
+        let json_out = std.sys.Stdio.Capture.stdout_text()?
+        assert json_out.starts_with("{\"username\":\"alice\",")
+        assert json_out.contains("\"status\":\"Claimed\"")
+        assert json_out.contains("\"site\":\"GitHub\"")
+        assert !json_out.contains("[+]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--local", "--site", "GitHub", "--format", "jsonl", "alice"]) == 0u8
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 1u64
+        assert lines[0u64].starts_with("{\"username\":\"alice\",")
+        assert lines[0u64].contains("\"status\":\"Claimed\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["--local", "--site", "GitHub", "--quiet", "alice"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "doctor checks local and remote components" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: sherlock.sources.MANIFEST_URL },
+            200u16,
+            "{}",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: sherlock.sources.EXCLUSIONS_URL },
+            200u16,
+            "",
+        ))
+        assert run(["--doctor"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("[ok] embedded manifest")
+        assert out.contains("[ok] remote manifest")
+        assert out.contains("[ok] exclusions")
+    }
+}
+
+test "check-sites passes claimed positive and unclaimed negative" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/blue" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/sherlockbloodcheck0000" },
+            http.StubReply.Ok { status: 404u16 },
+        ))
+        assert run(["--local", "--no-color", "--site", "GitHub", "--check-sites", "--limit", "1"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("[PASS] GitHub positive=Claimed negative=Available")
+        assert out.contains("check-sites: 0 failed")
+    }
+}
+
+test "fail-if-found and fail-if-all-failed exit codes" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        assert run(["--local", "--site", "GitHub", "--fail-if-found", "alice"]) == 2u8
+    }
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/alice" },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+        ))
+        assert run(["--local", "--site", "GitHub", "--fail-if-all-failed", "alice"]) == 4u8
+    }
+}
+
+test "progress and dashboard write counters to stderr" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        add_update_route()
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        assert run(["--local", "--no-color", "--site", "GitHub", "--progress", "alice"]) == 0u8
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("1/1 · 1 found")
+    }
+}

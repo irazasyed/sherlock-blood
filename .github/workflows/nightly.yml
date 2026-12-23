@@ -1,0 +1,35 @@
+name: Nightly live regression
+
+on:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          blood pkg fetch
+          blood build sherlock.main -o sherlock
+
+      - name: Live known-positive/negative checks
+        env:
+          SHERLOCK_DISABLE_UPDATE_CHECK: "1"
+        run: ./sherlock --local --no-color --site GitHub --site GitLab --check-sites --limit 2 --timeout 15

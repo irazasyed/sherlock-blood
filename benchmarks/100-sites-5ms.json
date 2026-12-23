@@ -1,0 +1,45 @@
+{
+  "environment": {
+    "platform": "darwin",
+    "python": "3.14.10",
+    "sites": 100,
+    "delay_ms": 5.0,
+    "runs": 9
+  },
+  "version": {
+    "blood": {
+      "median_ms": 4.98,
+      "mean_ms": 4.95,
+      "min_ms": 4.69,
+      "max_ms": 5.2,
+      "runs": 9
+    },
+    "upstream": {
+      "median_ms": 752.06,
+      "mean_ms": 744.6,
+      "min_ms": 699.35,
+      "max_ms": 789.09,
+      "runs": 9
+    }
+  },
+  "scan": {
+    "blood": {
+      "median_ms": 31.87,
+      "mean_ms": 32.43,
+      "min_ms": 31.11,
+      "max_ms": 35.27,
+      "runs": 9
+    },
+    "upstream": {
+      "median_ms": 804.47,
+      "mean_ms": 810.84,
+      "min_ms": 764.17,
+      "max_ms": 856.42,
+      "runs": 9
+    }
+  },
+  "summary": {
+    "version_speedup": 151.02,
+    "scan_speedup_total": 25.24
+  }
+}

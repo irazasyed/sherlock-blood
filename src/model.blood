@@ -1,0 +1,110 @@
+/// Core data model for the Sherlock port.
+namespace sherlock.model
+
+/// Verdict for one site probe.
+@derive(Copy, Eq)
+pub enum QueryStatus {
+    Claimed,
+    Available,
+    Unknown,
+    Illegal,
+    Waf,
+}
+
+/// Human-readable label matching upstream Sherlock's `QueryStatus` values.
+pub fn QueryStatus.label(status: QueryStatus) -> str {
+    match status {
+        .Claimed => "Claimed",
+        .Available => "Available",
+        .Unknown => "Unknown",
+        .Illegal => "Illegal",
+        .Waf => "WAF",
+    }
+}
+
+/// Detection methods declared by a target entry. Multiple flags may be set.
+@derive(Copy, Eq)
+pub struct ErrorTypes {
+    pub message: bool = false,
+    pub status_code: bool = false,
+    pub response_url: bool = false,
+}
+
+pub fn ErrorTypes.is_empty(t: ErrorTypes) -> bool {
+    !t.message && !t.status_code && !t.response_url
+}
+
+/// Request method override from the manifest.
+@derive(Copy, Eq)
+pub enum RequestMethod {
+    Default,
+    Get,
+    Head,
+    Post,
+    Put,
+}
+
+/// One social-network target parsed from a manifest.
+pub struct Site {
+    pub name: str,
+    pub url: str,
+    pub url_main: str,
+    pub username_claimed: str,
+    pub url_probe: Option<str> = Option<str>.None,
+    pub error_types: ErrorTypes = ErrorTypes {},
+    pub error_msgs: Vec<str> = [],
+    pub error_codes: Vec<u64> = [],
+    pub regex_check: Option<str> = Option<str>.None,
+    pub request_method: RequestMethod = RequestMethod.Default,
+    pub headers: Vec<(str, str)> = [],
+    pub payload_json: Option<str> = Option<str>.None,
+    pub is_nsfw: bool = false,
+    pub tags: Vec<str> = [],
+}
+
+/// Outcome of checking one username against one site.
+pub struct SiteResult {
+    pub username: str = "",
+    pub site_name: str,
+    pub url_main: str,
+    pub url_user: str,
+    pub status: QueryStatus,
+    pub http_status: Option<u16> = Option<u16>.None,
+    pub query_time_ms: Option<u64> = Option<u64>.None,
+    pub context: Option<str> = Option<str>.None,
+    pub evidence: str = "",
+}
+
+/// Error returned when a manifest cannot be parsed or validated.
+pub struct ManifestError {
+    pub detail: str,
+}
+
+/// One unusable manifest entry skipped during loading.
+pub struct ManifestIssue {
+    pub name: str,
+    pub reason: str,
+}
+
+/// Parsed manifest plus entries that this port cannot use.
+pub struct Manifest {
+    pub sites: Vec<Site>,
+    pub issues: Vec<ManifestIssue>,
+}
+
+/// Validate an unsupported error type value.
+pub fn is_supported_error_type(name: str) -> bool {
+    name == "message" || name == "status_code" || name == "response_url"
+}
+
+/// Build an ErrorTypes value from one decoded name.
+pub fn add_error_type(mut types: ErrorTypes, name: str) -> ErrorTypes {
+    if name == "message" {
+        types.message = true
+    } else if name == "status_code" {
+        types.status_code = true
+    } else if name == "response_url" {
+        types.response_url = true
+    }
+    types
+}

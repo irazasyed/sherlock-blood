@@ -1,0 +1,145 @@
+/// JSON-lines result cache for repeated scans and resume-friendly runs.
+namespace sherlock.cache
+
+/// Stable key for one username/site result.
+pub fn key_of(result: sherlock.model.SiteResult) -> str {
+    let key = result.username.clone()
+    key.push("|")
+    key.push(result.site_name)
+    key
+}
+
+/// Parse a status label back into QueryStatus.
+priv fn status_from_label(label: str) -> sherlock.model.QueryStatus {
+    if label == "Claimed" { return .Claimed }
+    if label == "Available" { return .Available }
+    if label == "Waf" || label == "WAF" { return .Waf }
+    if label == "Illegal" { return .Illegal }
+    .Unknown
+}
+
+/// Decode one cached JSON-object line.
+priv fn decode_line(line: str) -> Option<sherlock.model.SiteResult> {
+    let doc = try {
+        std.json.Doc.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let username = match root.get("username") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let site_name = match root.get("site") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if site_name.len() == 0u64 {
+        return .None
+    }
+    let url_main = match root.get("url_main") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let url_user = match root.get("url_user") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let label = match root.get("status") {
+        .Some(v) => v.as_str() ?? "Unknown",
+        .None => "Unknown",
+    }
+    let http_status: Option<u16> = match root.get("http_status") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => Option.Some(n.to_u16()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let query_time_ms: Option<u64> = match root.get("query_time_ms") {
+        .Some(v) => v.as_u64(),
+        .None => Option.None,
+    }
+    let context: Option<str> = match root.get("context") {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let evidence = match root.get("evidence") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    Option.Some(sherlock.model.SiteResult {
+        username,
+        site_name,
+        url_main,
+        url_user,
+        status: status_from_label(label),
+        http_status,
+        query_time_ms,
+        context,
+        evidence,
+    })
+}
+
+/// Load all cached results from a JSONL cache file (missing file = empty).
+pub fn load_vec(path: str) -> Vec<sherlock.model.SiteResult> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_regular_bounded(path, 32_000_000u64)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    let out: Vec<sherlock.model.SiteResult> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if decode_line(trimmed) is .Some(result) {
+            out.push(move result)
+        }
+    }
+    out
+}
+
+/// Load cached results keyed by `username|site`.
+pub fn load_map(path: str) -> Map<str, sherlock.model.SiteResult> needs { std.sys.Fs } {
+    let map: Map<str, sherlock.model.SiteResult> = Map.new()
+    let loaded = load_vec(path)
+    for result in move loaded {
+        let key = key_of(result)
+        map.insert(key, move result)
+    }
+    map
+}
+
+/// Merge fresh results into a JSONL cache file.
+pub fn save_results(path: str, results: Vec<sherlock.model.SiteResult>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = load_vec(path)
+    let merged: Vec<sherlock.model.SiteResult> = []
+    for old in move existing {
+        let old_key = key_of(old)
+        let replaced: bool = for fresh in results {
+            if key_of(fresh) == old_key {
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            merged.push(move old)
+        }
+    }
+    for fresh in results {
+        merged.push(fresh.clone())
+    }
+    let out = std.text.with_capacity(4096u64)
+    for item in merged {
+        out.push(sherlock.output.result_json(item))
+        out.push("\n")
+    }
+    std.sys.write_text(path, out)?
+}

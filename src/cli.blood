@@ -1,0 +1,678 @@
+/// Command-line parsing and option validation for the Sherlock CLI.
+namespace sherlock.cli
+
+/// A user-facing command-line error.
+pub struct CliError {
+    pub detail: str,
+}
+
+/// Stdout/structured output format.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Text,
+    Json,
+    Jsonl,
+}
+
+/// Transport backend choice.
+@derive(Copy, Eq)
+pub enum TransportChoice {
+    Native,
+    Curl,
+    Auto,
+}
+
+/// Parsed command-line options.
+pub struct CliOptions {
+    pub usernames: Vec<str> = [],
+    pub site_list: Vec<str> = [],
+    pub verbose: bool = false,
+    pub folderoutput: Option<str> = Option<str>.None,
+    pub output: Option<str> = Option<str>.None,
+    pub csv: bool = false,
+    pub xlsx: bool = false,
+    pub proxy: Option<str> = Option<str>.None,
+    pub dump_response: bool = false,
+    pub json_file: Option<str> = Option<str>.None,
+    pub timeout_seconds: f64 = 60.0,
+    pub print_all: bool = false,
+    pub print_found: bool = true,
+    pub no_color: bool = false,
+    pub browse: bool = false,
+    pub local: bool = false,
+    pub nsfw: bool = false,
+    pub txt: bool = false,
+    pub html: bool = false,
+    pub filename_prefix: str = "",
+    pub ignore_exclusions: bool = false,
+    pub input_file: Option<str> = Option<str>.None,
+    pub help: bool = false,
+    pub version: bool = false,
+    pub concurrency: u64 = 40u64,
+    pub retries: u64 = 0u64,
+    pub retry_backoff_ms: u64 = 250u64,
+    pub rate_limit_ms: u64 = 0u64,
+    pub transport: TransportChoice = .Native,
+    pub format: OutputFormat = .Text,
+    pub quiet: bool = false,
+    pub explain: bool = false,
+    pub fail_if_found: bool = false,
+    pub fail_if_all_failed: bool = false,
+    pub tags: Vec<str> = [],
+    pub exclude_tags: Vec<str> = [],
+    pub config: Option<str> = Option<str>.None,
+    pub profile: Option<str> = Option<str>.None,
+    pub completion: Option<str> = Option<str>.None,
+    pub man: bool = false,
+    pub cache: Option<str> = Option<str>.None,
+    pub manifest_cache: Option<str> = Option<str>.None,
+    pub refresh: bool = false,
+    pub dashboard: bool = false,
+    pub progress: bool = false,
+    pub no_progress: bool = false,
+    pub doctor: bool = false,
+    pub check_sites: bool = false,
+    pub limit: u64 = 0u64,
+}
+
+/// Extract `value` from `--option=value` (or `-o=value`).
+priv fn attached_value(arg: str, option: str) -> Option<str> {
+    if arg.len() <= option.len() || !arg.starts_with(option) {
+        return Option.None
+    }
+    if arg.byte(option.len()) != '=' {
+        return Option.None
+    }
+    Option.Some(arg[option.len() + 1u64..].clone())
+}
+
+/// Fetch the value token following an option.
+priv fn require_value(args: [str], i: u64, option: str) -> str fails { CliError } {
+    if i >= args.len() {
+        fail CliError { detail: "argument $option: expected one argument" }
+    }
+    args[i].clone()
+}
+
+/// Parse and validate a `--timeout` argument.
+priv fn parse_timeout(text: str) -> f64 fails { CliError } {
+    let value: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail CliError {
+            detail: "argument --timeout: Invalid timeout value: $text. Timeout must be a positive number.",
+        },
+    }
+    if !(value > 0.0) || value > 9_000_000_000.0 {
+        fail CliError {
+            detail: "argument --timeout: Invalid timeout value: $text. Timeout must be a finite, positive number.",
+        }
+    }
+    value
+}
+
+/// Parse a non-negative integer option.
+priv fn parse_u64_arg(text: str, option: str) -> u64 fails { CliError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail CliError { detail: "argument $option: expected a non-negative integer, got '$text'" },
+        std.Overflow { .. } => fail CliError { detail: "argument $option: integer out of range '$text'" },
+    }
+}
+
+/// Parse `--transport`.
+priv fn parse_transport(text: str) -> TransportChoice fails { CliError } {
+    if text == "native" { return .Native }
+    if text == "curl" { return .Curl }
+    if text == "auto" { return .Auto }
+    fail CliError { detail: "argument --transport: expected native, curl, or auto" }
+}
+
+/// Parse `--format`.
+priv fn parse_format(text: str) -> OutputFormat fails { CliError } {
+    if text == "text" { return .Text }
+    if text == "json" { return .Json }
+    if text == "jsonl" { return .Jsonl }
+    fail CliError { detail: "argument --format: expected text, json, or jsonl" }
+}
+
+/// Parse Sherlock's CLI flags (argv without the program name).
+priv fn parse_args(args: [str]) -> CliOptions fails { CliError } {
+    parse_args_with(args, CliOptions {})?
+}
+
+/// Parse CLI flags on top of pre-populated defaults (for example from a config file).
+pub fn parse_args_with(args: [str], base: CliOptions) -> CliOptions fails { CliError } {
+    let opts = base.clone()
+    let i: u64 = 0u64
+    let positional_only: bool = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1u64
+
+        if positional_only {
+            opts.usernames.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            opts.help = true
+            continue
+        }
+        if arg == "--version" {
+            opts.version = true
+            continue
+        }
+        if arg == "--verbose" || arg == "-v" || arg == "-d" || arg == "--debug" {
+            opts.verbose = true
+            continue
+        }
+        if arg == "--csv" {
+            opts.csv = true
+            continue
+        }
+        if arg == "--xlsx" {
+            opts.xlsx = true
+            continue
+        }
+        if arg == "--txt" {
+            opts.txt = true
+            continue
+        }
+        if arg == "--print-all" {
+            opts.print_all = true
+            continue
+        }
+        if arg == "--print-found" {
+            opts.print_found = true
+            continue
+        }
+        if arg == "--no-color" {
+            opts.no_color = true
+            continue
+        }
+        if arg == "--dump-response" {
+            opts.dump_response = true
+            continue
+        }
+        if arg == "--ignore-exclusions" {
+            opts.ignore_exclusions = true
+            continue
+        }
+        if arg == "--browse" || arg == "-b" {
+            opts.browse = true
+            continue
+        }
+        if arg == "--local" || arg == "-l" {
+            opts.local = true
+            continue
+        }
+        if arg == "--nsfw" {
+            opts.nsfw = true
+            continue
+        }
+        if arg == "--folderoutput" || arg == "-fo" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.folderoutput = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--folderoutput") is .Some(value) {
+            opts.folderoutput = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "-fo") is .Some(value) {
+            opts.folderoutput = Option.Some(move value)
+            continue
+        }
+        if arg == "--output" || arg == "-o" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.output = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--output") is .Some(value) {
+            opts.output = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "-o") is .Some(value) {
+            opts.output = Option.Some(move value)
+            continue
+        }
+        if arg == "--site" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.site_list.push(move value)
+            continue
+        }
+        if attached_value(arg, "--site") is .Some(value) {
+            opts.site_list.push(move value)
+            continue
+        }
+        if arg == "--proxy" || arg == "-p" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.proxy = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--proxy") is .Some(value) {
+            opts.proxy = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "-p") is .Some(value) {
+            opts.proxy = Option.Some(move value)
+            continue
+        }
+        if arg == "--json" || arg == "-j" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.json_file = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--json") is .Some(value) {
+            opts.json_file = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "-j") is .Some(value) {
+            opts.json_file = Option.Some(move value)
+            continue
+        }
+        if arg == "--timeout" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.timeout_seconds = parse_timeout(value)?
+            continue
+        }
+        if attached_value(arg, "--timeout") is .Some(value) {
+            opts.timeout_seconds = parse_timeout(value)?
+            continue
+        }
+        if arg == "--filename-prefix" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.filename_prefix = move value
+            continue
+        }
+        if attached_value(arg, "--filename-prefix") is .Some(value) {
+            opts.filename_prefix = move value
+            continue
+        }
+        if arg == "--input-file" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.input_file = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--input-file") is .Some(value) {
+            opts.input_file = Option.Some(move value)
+            continue
+        }
+        if arg == "--html" {
+            opts.html = true
+            continue
+        }
+        if arg == "--quiet" || arg == "-q" {
+            opts.quiet = true
+            continue
+        }
+        if arg == "--explain" {
+            opts.explain = true
+            continue
+        }
+        if arg == "--fail-if-found" {
+            opts.fail_if_found = true
+            continue
+        }
+        if arg == "--fail-if-all-failed" {
+            opts.fail_if_all_failed = true
+            continue
+        }
+        if arg == "--refresh" {
+            opts.refresh = true
+            continue
+        }
+        if arg == "--dashboard" || arg == "--tui" {
+            opts.dashboard = true
+            continue
+        }
+        if arg == "--progress" {
+            opts.progress = true
+            continue
+        }
+        if arg == "--no-progress" {
+            opts.no_progress = true
+            continue
+        }
+        if arg == "--doctor" {
+            opts.doctor = true
+            continue
+        }
+        if arg == "--check-sites" {
+            opts.check_sites = true
+            continue
+        }
+        if arg == "--man" {
+            opts.man = true
+            continue
+        }
+        if arg == "--jsonl" {
+            opts.format = .Jsonl
+            continue
+        }
+        if arg == "--workers" || arg == "--concurrency" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            let n = parse_u64_arg(value, arg)?
+            if n == 0u64 { fail CliError { detail: "argument $arg: must be at least 1" } }
+            opts.concurrency = n
+            continue
+        }
+        if attached_value(arg, "--workers") is .Some(value) {
+            opts.concurrency = parse_u64_arg(value, "--workers")?
+            continue
+        }
+        if attached_value(arg, "--concurrency") is .Some(value) {
+            opts.concurrency = parse_u64_arg(value, "--concurrency")?
+            continue
+        }
+        if arg == "--retries" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.retries = parse_u64_arg(value, arg)?
+            continue
+        }
+        if attached_value(arg, "--retries") is .Some(value) {
+            opts.retries = parse_u64_arg(value, "--retries")?
+            continue
+        }
+        if arg == "--retry-backoff-ms" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.retry_backoff_ms = parse_u64_arg(value, arg)?
+            continue
+        }
+        if attached_value(arg, "--retry-backoff-ms") is .Some(value) {
+            opts.retry_backoff_ms = parse_u64_arg(value, "--retry-backoff-ms")?
+            continue
+        }
+        if arg == "--rate-limit-ms" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.rate_limit_ms = parse_u64_arg(value, arg)?
+            continue
+        }
+        if attached_value(arg, "--rate-limit-ms") is .Some(value) {
+            opts.rate_limit_ms = parse_u64_arg(value, "--rate-limit-ms")?
+            continue
+        }
+        if arg == "--transport" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.transport = parse_transport(value)?
+            continue
+        }
+        if attached_value(arg, "--transport") is .Some(value) {
+            opts.transport = parse_transport(value)?
+            continue
+        }
+        if arg == "--format" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.format = parse_format(value)?
+            continue
+        }
+        if attached_value(arg, "--format") is .Some(value) {
+            opts.format = parse_format(value)?
+            continue
+        }
+        if arg == "--tag" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.tags.push(move value)
+            continue
+        }
+        if attached_value(arg, "--tag") is .Some(value) {
+            opts.tags.push(move value)
+            continue
+        }
+        if arg == "--exclude-tag" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.exclude_tags.push(move value)
+            continue
+        }
+        if attached_value(arg, "--exclude-tag") is .Some(value) {
+            opts.exclude_tags.push(move value)
+            continue
+        }
+        if arg == "--config" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.config = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--config") is .Some(value) {
+            opts.config = Option.Some(move value)
+            continue
+        }
+        if arg == "--profile" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.profile = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--profile") is .Some(value) {
+            opts.profile = Option.Some(move value)
+            continue
+        }
+        if arg == "--completion" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.completion = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--completion") is .Some(value) {
+            opts.completion = Option.Some(move value)
+            continue
+        }
+        if arg == "--manifest-cache" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.manifest_cache = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--manifest-cache") is .Some(value) {
+            opts.manifest_cache = Option.Some(move value)
+            continue
+        }
+        if arg == "--cache" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.cache = Option.Some(move value)
+            continue
+        }
+        if attached_value(arg, "--cache") is .Some(value) {
+            opts.cache = Option.Some(move value)
+            continue
+        }
+        if arg == "--limit" {
+            let value = require_value(args, i, arg)?
+            i += 1u64
+            opts.limit = parse_u64_arg(value, arg)?
+            continue
+        }
+        if attached_value(arg, "--limit") is .Some(value) {
+            opts.limit = parse_u64_arg(value, "--limit")?
+            continue
+        }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            fail CliError { detail: "unrecognized arguments: $arg" }
+        }
+        opts.usernames.push(arg.clone())
+    }
+    opts
+}
+
+/// Number of requested report formats.
+pub fn format_count(opts: CliOptions) -> u64 {
+    let count: u64 = 0u64
+    if opts.txt {
+        count += 1u64
+    }
+    if opts.csv {
+        count += 1u64
+    }
+    if opts.xlsx {
+        count += 1u64
+    }
+    if opts.html {
+        count += 1u64
+    }
+    if opts.format != .Text {
+        count += 1u64
+    }
+    count
+}
+
+/// Validate option combinations after usernames have been expanded.
+pub fn validate_options(opts: CliOptions, usernames: Vec<str>) -> Option<str> {
+    if opts.output is .Some(_) && opts.folderoutput is .Some(_) {
+        return .Some("You can only use one of the output methods.")
+    }
+    if opts.output is .Some(_) && usernames.len() != 1u64 {
+        return .Some("You can only use --output with a single username (a {?} wildcard expands to more than one).")
+    }
+    if opts.output is .Some(_) && format_count(opts) > 1u64 {
+        return .Some("You can only use --output with a single output format")
+    }
+    let writes_files: bool = opts.txt || opts.csv || opts.xlsx || opts.html
+    if opts.output is .None && writes_files {
+        let seen: Map<str, str> = Map.new()
+        for username in usernames {
+            let filename: str = try {
+                sherlock.report.safe_result_filename(username)?
+            } catch {
+                sherlock.report.PathError { detail } => return .Some("Error: $detail."),
+            }
+            if seen.lookup(filename) is .Some(other) {
+                let out = "Error: usernames "
+                out.push(py_quote(other))
+                out.push(" and ")
+                out.push(py_quote(username))
+                out.push(" would both be saved as '")
+                out.push(filename)
+                out.push("'. Search for them separately.")
+                return .Some(out)
+            }
+            seen.insert(filename, username.clone())
+        }
+    }
+    Option.None
+}
+
+/// Python-like single-quoted repr used in CLI error messages.
+pub fn py_quote(text: str) -> str {
+    let prefer_double: bool = text.contains("'") && !text.contains("\"")
+    let quote: str = if prefer_double { "\"" } else { "'" }
+    let out = std.text.with_capacity(text.len() + 2u64)
+    out.push(quote)
+    out.push(text)
+    out.push(quote)
+    out
+}
+
+/// Usage text shown by `--help`.
+pub fn usage_text() -> str {
+    "usage: sherlock [-h] [--version] [--verbose] [--folderoutput FOLDEROUTPUT] [--output OUTPUT] [--csv] [--xlsx] [--site SITE_NAME] [--proxy PROXY_URL] [--dump-response] [--json JSON_FILE] [--timeout TIMEOUT] [--print-all] [--print-found] [--no-color] [--browse] [--local] [--nsfw] [--txt] [--ignore-exclusions] [--input-file FILE] [USERNAMES ...]\n"
+}
+
+/// Help body for `-h` / `--help`.
+pub fn help_text() -> str {
+    let out = usage_text()
+    out.push("\nSherlock: Find Usernames Across Social Networks (Blood port, upstream 0.16.2)\n\n")
+    out.push("positional arguments:\n")
+    out.push("  USERNAMES             One or more usernames to check. Use {?} to expand to '_', '-', '.'.\n\n")
+    out.push("options:\n")
+    out.push("  -h, --help            show this help message and exit\n")
+    out.push("  --version             Display version information.\n")
+    out.push("  --verbose, -v, -d, --debug\n                        Display extra debugging information and metrics.\n")
+    out.push("  --folderoutput FOLDEROUTPUT, -fo FOLDEROUTPUT\n                        Save reports for multiple usernames in this folder.\n")
+    out.push("  --output OUTPUT, -o OUTPUT\n                        Save the single-username report to this file.\n")
+    out.push("  --csv                 Create a CSV report.\n")
+    out.push("  --xlsx                Create an XLSX report.\n")
+    out.push("  --html                Create a self-contained HTML report.\n")
+    out.push("  --format text|json|jsonl\n                        Select human text, final JSON, or streaming JSON lines.\n")
+    out.push("  --jsonl               Alias for --format jsonl.\n")
+    out.push("  --quiet, -q           Suppress human terminal output.\n")
+    out.push("  --explain             Append response evidence snippets to result lines.\n")
+    out.push("  --workers N, --concurrency N\n                        Maximum concurrent site probes (default 40).\n")
+    out.push("  --retries N           Retry transient failures/status codes.\n")
+    out.push("  --retry-backoff-ms N  Base retry delay in milliseconds (default 250).\n")
+    out.push("  --rate-limit-ms N     Minimum spacing per origin in milliseconds.\n")
+    out.push("  --transport MODE      native, curl, or auto (default native).\n")
+    out.push("  --tag TAG             Filter sites by tag/preset (repeatable).\n")
+    out.push("  --exclude-tag TAG     Exclude sites by tag/preset (repeatable).\n")
+    out.push("  --cache FILE          Read/write a JSONL result cache.\n")
+    out.push("  --manifest-cache FILE Cache the remote manifest body.\n")
+    out.push("  --refresh             Ignore cached results/manifest and refetch.\n")
+    out.push("  --progress            Show live progress counters on stderr.\n")
+    out.push("  --no-progress         Disable the default live progress line.\n")
+    out.push("  --dashboard, --tui    Show a dashboard-style live progress line.\n")
+    out.push("  --fail-if-found       Exit 2 when any profile is claimed.\n")
+    out.push("  --fail-if-all-failed  Exit 4 when every query for a username failed.\n")
+    out.push("  --config FILE         Load defaults from a TOML config file.\n")
+    out.push("  --profile NAME        Select a [profile.NAME] config section.\n")
+    out.push("  --doctor              Run environment/manifest/network diagnostics.\n")
+    out.push("  --check-sites         Run live positive+negative target checks.\n")
+    out.push("  --limit N             Limit check-sites targets (default 20).\n")
+    out.push("  --completion SHELL    Print bash/zsh/fish completion script.\n")
+    out.push("  --man                 Print man page source.\n")
+    out.push("  --site SITE_NAME      Limit analysis to the listed site(s); repeatable.\n")
+    out.push("  --proxy PROXY_URL, -p PROXY_URL\n                        Send requests through an HTTP/HTTPS/SOCKS proxy using curl.\n")
+    out.push("  --dump-response       Dump HTTP responses for debugging.\n")
+    out.push("  --json JSON_FILE, -j JSON_FILE\n                        Load a local or remote JSON manifest, or a GitHub PR number.\n")
+    out.push("  --timeout TIMEOUT     Per-request timeout in seconds (Default: 60).\n")
+    out.push("  --print-all           Output sites where the username was not found.\n")
+    out.push("  --print-found         Output sites where the username was found (default).\n")
+    out.push("  --no-color            Disable ANSI color output.\n")
+    out.push("  --browse, -b          Open claimed profile URLs in the default browser.\n")
+    out.push("  --local, -l           Use the bundled local data.json.\n")
+    out.push("  --nsfw                Include NSFW sites.\n")
+    out.push("  --txt                 Enable creation of a txt report.\n")
+    out.push("  --filename-prefix PREFIX\n                        Prefix generated report filenames.\n")
+    out.push("  --ignore-exclusions   Ignore upstream false-positive exclusions.\n")
+    out.push("  --input-file FILE     Read usernames from FILE, one per line ('-' for stdin).\n")
+    out
+}
+
+/// Shell completion script for bash, zsh, or fish.
+pub fn completion_script(shell: str) -> Option<str> {
+    let flags = "--help --version --verbose --site --print-all --print-found --txt --csv --xlsx --html --output --folderoutput --filename-prefix --json --local --nsfw --ignore-exclusions --input-file --timeout --dump-response --browse --no-color --proxy --concurrency --workers --retries --retry-backoff-ms --rate-limit-ms --transport --format --jsonl --quiet --explain --fail-if-found --fail-if-all-failed --tag --exclude-tag --config --profile --completion --man --cache --refresh --dashboard --tui --progress --no-progress --doctor --check-sites --limit"
+    if shell == "bash" {
+        let out = "_sherlock_blood() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  COMPREPLY=( $$(compgen -W \"${flags}\" -- \"$$cur\") )\n}\ncomplete -F _sherlock_blood sherlock\n"
+        return Option.Some(out)
+    }
+    if shell == "zsh" {
+        let out = "#compdef sherlock\n_sherlock_blood() {\n  _arguments '*: :(${flags})'\n}\n_sherlock_blood \"$$@\"\n"
+        return Option.Some(out)
+    }
+    if shell == "fish" {
+        let out = ""
+        for flag in flags.split(" ") {
+            out.push("complete -c sherlock -l ")
+            out.push(flag[2u64..])
+            out.push("\n")
+        }
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+/// Roff man page source for `sherlock(1)`.
+pub fn man_page() -> str {
+    ".TH SHERLOCK-BLOOD 1 \"\" \"0.1.0\" \"Sherlock Blood\"\n.SH NAME\nsherlock \\- hunt usernames across social networks\n.SH SYNOPSIS\n.B sherlock\n[options] USERNAMES...\n.SH DESCRIPTION\nExperimental native Blood port of Sherlock with live streaming results.\n.SH OPTIONS\n.TP\n.B \\-\\-site NAME\nLimit scan to named sites (repeatable).\n.TP\n.B \\-\\-print-all\nShow available, blocked, illegal, and unknown sites too.\n.TP\n.B \\-\\-txt, \\-\\-csv, \\-\\-xlsx, \\-\\-html\nWrite reports in the selected format(s).\n.TP\n.B \\-\\-format text|json|jsonl\nSelect terminal or structured output.\n.TP\n.B \\-\\-concurrency N\nMaximum concurrent site probes (default 40).\n.TP\n.B \\-\\-retries N, \\-\\-rate-limit-ms N\nTransient retries and per-host spacing.\n.TP\n.B \\-\\-proxy URL, \\-\\-transport native|curl|auto\nProxy and transport backend selection.\n.TP\n.B \\-\\-doctor, \\-\\-check-sites\nRun environment diagnostics or live target health checks.\n.SH AUTHOR\nSherlock Project; Blood port by irazasyed.\n"
+}

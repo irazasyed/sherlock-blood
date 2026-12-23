@@ -1,0 +1,366 @@
+/// Offline tests for the concurrent probe scheduler using `http.Client.Stub`.
+namespace sherlock.probe
+
+priv fn site(url: str, types: sherlock.model.ErrorTypes) -> sherlock.model.Site {
+    sherlock.model.Site {
+        name: "Fake",
+        url: url.clone(),
+        url_main: "https://example.test",
+        username_claimed: "blue",
+        error_types: types,
+    }
+}
+
+priv fn status_only() -> sherlock.model.ErrorTypes {
+    sherlock.model.ErrorTypes { status_code: true }
+}
+
+priv fn options() -> ProbeOptions {
+    ProbeOptions {}
+}
+
+test "status_code 2xx is claimed with HEAD by default" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        let sites: Vec<sherlock.model.Site> = [site("https://example.test/{}", status_only())]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results.len() == 1u64
+        assert results[0u64].status is .Claimed
+        assert results[0u64].url_user == "https://example.test/alice"
+        assert results[0u64].http_status is .Some(200u16)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0u64].method is .Head
+    }
+}
+
+test "404 is available and 302 without response_url follows redirects" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 404u16 },
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/bob/alice" },
+            http.StubReply.Ok { status: 302u16, headers: redirect_headers("/final")? },
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/final" },
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        let sites: Vec<sherlock.model.Site> = [
+            sherlock.model.Site {
+                name: "Alice",
+                url: "https://example.test/{}",
+                url_main: "https://example.test",
+                username_claimed: "blue",
+                error_types: status_only(),
+            },
+            sherlock.model.Site {
+                name: "Bob",
+                url: "https://example.test/bob/{}",
+                url_main: "https://example.test",
+                username_claimed: "blue",
+                error_types: status_only(),
+            },
+        ]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results[0u64].status is .Available
+        assert results[1u64].status is .Claimed
+        assert results[1u64].url_user == "https://example.test/bob/alice"
+    }
+}
+
+priv fn redirect_headers(location: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", location)?
+    headers
+}
+
+test "HEAD fallback retries GET after 405" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/alice" },
+            405u16,
+            "",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/alice" },
+            200u16,
+            "profile page",
+        ))
+        let sites: Vec<sherlock.model.Site> = [site("https://example.test/{}", status_only())]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results[0u64].status is .Claimed
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0u64].method is .Head
+        assert sent[1u64].method is .Get
+    }
+}
+
+test "response_url detection does not follow redirects" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 302u16, headers: redirect_headers("/missing")? },
+        ))
+        let types = sherlock.model.ErrorTypes { response_url: true }
+        let sites: Vec<sherlock.model.Site> = [site("https://example.test/{}", types)]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results[0u64].status is .Available
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "message detection and request payload shape" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api" },
+            200u16,
+            "no such user",
+        ))
+        let types = sherlock.model.ErrorTypes { message: true }
+        let sites: Vec<sherlock.model.Site> = [sherlock.model.Site {
+            name: "API",
+            url: "https://example.test/users/{}",
+            url_main: "https://example.test",
+            username_claimed: "blue",
+            url_probe: .Some("https://example.test/api"),
+            error_types: types,
+            error_msgs: ["no such user"],
+            request_method: .Post,
+            headers: [("X-Test", "yes")],
+            payload_json: .Some("{\"name\":\"{}\"}"),
+        }]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results[0u64].status is .Available
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0u64].method is .Post
+        assert sent[0u64].headers.get("X-Test") is .Some("yes")
+        assert sent[0u64].body.default_content_type() is .Some("application/json")
+        assert sent[0u64].body is http.ClientBody.Json { data: "{\"name\":\"alice\"}" }
+    }
+}
+
+test "network timeouts and WAF responses classify as expected" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        let headers = http.ClientHeaders.new()
+        headers.set("cf-mitigated", "challenge")?
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/waf/alice" },
+            http.StubReply.Ok { status: 200u16, headers: move headers },
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/down/alice" },
+            http.StubReply.Err { kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total } },
+        ))
+        let sites: Vec<sherlock.model.Site> = [
+            site("https://example.test/waf/{}", status_only()),
+            site("https://example.test/down/{}", status_only()),
+        ]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results[0u64].status is .Waf
+        assert results[1u64].status is .Unknown
+        assert results[1u64].context is .Some("Timeout Error")
+        assert results[1u64].http_status is .None
+    }
+}
+
+test "illegal regex username skips requests and dump prints verdict" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Any,
+            http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("profile page") },
+        ))
+        let types = sherlock.model.ErrorTypes { message: true }
+        let sites: Vec<sherlock.model.Site> = [
+            sherlock.model.Site {
+                name: "Regexed",
+                url: "https://example.test/{}",
+                url_main: "https://example.test",
+                username_claimed: "blue",
+                error_types: types,
+                error_msgs: ["no such user"],
+                regex_check: .Some("^[a-z]+$"),
+            },
+            sherlock.model.Site {
+                name: "Plain",
+                url: "https://example.test/plain/{}",
+                url_main: "https://example.test",
+                username_claimed: "blue",
+                error_types: types,
+                error_msgs: ["no such user"],
+            },
+        ]
+        let opts = ProbeOptions { dump_response: true }
+        let results = probe_sites("Alice1", sites, opts, .None)
+        assert results[0u64].status is .Illegal
+        assert results[0u64].url_user == ""
+        assert results[1u64].status is .Claimed
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("TARGET NAME   : Plain")
+        assert text.contains("VERDICT       : Claimed")
+    }
+}
+
+test "transient transport failures retry with configured attempts" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.err(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/alice" },
+            http.RequestError.Transport { detail: "boom" },
+        ))
+        let opts = ProbeOptions { retries: 1u64, retry_backoff_ms: 0u64 }
+        let sites: Vec<sherlock.model.Site> = [site("https://example.test/{}", status_only())]
+        let results = probe_sites("alice", sites, opts, .None)
+        assert results[0u64].status is .Unknown
+        assert results[0u64].context is .Some("Error Connecting")
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "transient HTTP status retries and counts attempts" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Exact { path: "/alice" },
+            http.StubReply.Ok { status: 503u16 },
+        ))
+        let opts = ProbeOptions { retries: 2u64, retry_backoff_ms: 0u64 }
+        let sites: Vec<sherlock.model.Site> = [site("https://example.test/{}", status_only())]
+        let results = probe_sites("alice", sites, opts, .None)
+        assert results[0u64].status is .Unknown
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "gzip-encoded native response is decoded and evidence recorded" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Encoding", "gzip")?
+        let gz = std.compress.gzip.compress(std.bytes.of_str("no such user"))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/alice" },
+            200u16,
+            move headers,
+            move gz,
+        ))
+        let types = sherlock.model.ErrorTypes { message: true }
+        let sites: Vec<sherlock.model.Site> = [sherlock.model.Site {
+            name: "GzipMsg",
+            url: "https://example.test/{}",
+            url_main: "https://example.test",
+            username_claimed: "blue",
+            error_types: types,
+            error_msgs: ["no such user"],
+        }]
+        let results = probe_sites("alice", sites, options(), .None)
+        assert results[0u64].status is .Available
+        assert results[0u64].evidence.contains("no such user")
+    }
+}
+
+test "per-host rate limiting spaces concurrent requests" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Any,
+            http.StubReply.Ok { status: 200u16 },
+        ))
+        let opts = ProbeOptions { rate_limit_ms: 15u64, max_in_flight: 3u64 }
+        let sites: Vec<sherlock.model.Site> = [
+            site("https://limited.test/a/{}", status_only()),
+            site("https://limited.test/b/{}", status_only()),
+            site("https://limited.test/c/{}", status_only()),
+        ]
+        let timer = std.time.Timer.start()
+        let results = probe_sites("alice", sites, opts, .None)
+        let elapsed = timer.elapsed_ms()
+        assert results.len() == 3u64
+        assert results[0u64].status is .Claimed
+        assert elapsed >= 20u64
+    }
+}

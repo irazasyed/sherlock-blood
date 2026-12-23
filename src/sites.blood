@@ -1,0 +1,487 @@
+/// Manifest loading, validation and username gate checks.
+namespace sherlock.sites
+
+/// Find `needle` in `text`, returning `None` when absent.
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(text.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// Find the last `needle` in `text`, returning `None` when absent.
+priv fn rfind_opt(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(text.rfind(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// Lower bound of two optional positions.
+priv fn min_pos(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) | (.None, .Some(x)) => .Some(x),
+        (.None, .None) => .None,
+    }
+}
+
+/// Extract a URL host the way Python's `urlparse(url).hostname` does for our inputs.
+priv fn extract_host(url: str) -> Option<str> {
+    let scheme_end = find_opt(url, "://")
+    let after_scheme: u64 = match scheme_end {
+        .Some(i) => i + 3u64,
+        .None => return Option.None,
+    }
+    if after_scheme > url.len() {
+        return Option.None
+    }
+    let rest: str = url[after_scheme..]
+    let slash = find_opt(rest, "/")
+    let question = find_opt(rest, "?")
+    let hash = find_opt(rest, "#")
+    let end: u64 = min_pos(min_pos(slash, question), hash) ?? rest.len()
+    let authority: str = rest[..end]
+    let host_port: str = match rfind_opt(authority, "@") {
+        .Some(at) => authority[at + 1u64..],
+        .None => authority,
+    }
+    if host_port.len() == 0 {
+        return Option.None
+    }
+    if host_port.starts_with("[") {
+        let close = match find_opt(host_port, "]") {
+            .Some(i) => i,
+            .None => return Option.None,
+        }
+        if close <= 1u64 {
+            return Option.None
+        }
+        return Option.Some(host_port[1u64..close].clone())
+    }
+    let host: str = match rfind_opt(host_port, ":") {
+        .Some(colon) => host_port[..colon],
+        .None => host_port,
+    }
+    if host.len() == 0 {
+        return Option.None
+    }
+    Option.Some(host.clone())
+}
+
+/// Python `url_host_is_valid` equivalent: DNS-label length limits and no `%`.
+pub fn url_host_is_valid(url: str) -> bool {
+    let host: str = match extract_host(url) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    if host.contains("%") || host.contains("[") || host.contains("]") {
+        return false
+    }
+    if host.len() > 253u64 {
+        return false
+    }
+    for label in host.split(".") {
+        if label.len() == 0u64 || label.len() > 63u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Percent-encode a username exactly like Python `urllib.parse.quote(username, safe="")`.
+pub fn encoded_username(username: str) -> str {
+    let out: str = std.text.with_capacity(username.len())
+    std.enc.push_percent(mut out, username, .Component)
+    out
+}
+
+/// Replace every `{}` in `template` with `replacement`.
+pub fn interpolate(template: str, replacement: str) -> str {
+    std.text.replace(template, "{}", replacement)
+}
+
+/// Profile URL for `username` on `site` (percent-encoding the username).
+pub fn profile_url(site: sherlock.model.Site, username: str) -> str {
+    interpolate(site.url, encoded_username(username))
+}
+
+/// URL actually probed for `username` on `site`.
+pub fn probe_url(site: sherlock.model.Site, username: str) -> str {
+    let encoded = encoded_username(username)
+    match site.url_probe {
+        .Some(probe) => interpolate(probe, encoded),
+        .None => interpolate(site.url, encoded),
+    }
+}
+
+/// Whether `pattern` compiles with either the DFA engine or the PCRE fallback.
+priv fn regex_pattern_valid(pattern: str) -> bool {
+    let standard = try {
+        let _ = regex.Matcher.compile(pattern, regex.CompileOptions {})?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+    if standard {
+        return true
+    }
+    try {
+        let _ = regex.compile_pcre(pattern)?
+        true
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+/// Python `re.search(pattern, username) is not None`, with PCRE lookaround fallback.
+priv fn regex_allows(pattern: str, username: str) -> bool {
+    try {
+        let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {})?
+        regex.find(matcher, username) is .Some
+    } catch {
+        regex.Refused { .. } => {
+            try {
+                let pcre = regex.compile_pcre(pattern)?
+                pcre.is_match(username)
+            } catch {
+                regex.Refused { .. } => false,
+            }
+        },
+    }
+}
+
+/// Whether `username` is legal for this site before any network call is made.
+pub fn site_allows_username(site: sherlock.model.Site, username: str) -> bool {
+    if username.len() == 0u64 {
+        return false
+    }
+    if site.regex_check is .Some(pattern) {
+        if !regex_allows(pattern, username) {
+            return false
+        }
+    }
+    let encoded = encoded_username(username)
+    let url = interpolate(site.url, encoded)
+    if !url_host_is_valid(url) {
+        return false
+    }
+    if site.url_probe is .Some(probe) {
+        let probe_url = interpolate(probe, encoded)
+        if !url_host_is_valid(probe_url) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decode `errorType` (string or non-empty array) into flags.
+priv fn decode_error_types(node: std.json.DocNode) -> sherlock.model.ErrorTypes {
+    let out = sherlock.model.ErrorTypes {}
+    if node.get("errorType") is .Some(value) {
+        if value.is_str() {
+            if value.as_str() is .Some(name) {
+                out = sherlock.model.add_error_type(mut out, name)
+            }
+        } else if value.is_array() {
+            let elems = value.elems()
+            while elems.next(value) is .Some(elem) {
+                if elem.as_str() is .Some(name) {
+                    out = sherlock.model.add_error_type(mut out, name)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode a string or list-of-strings field into a list.
+priv fn decode_strings(node: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.get(key) is .Some(value) {
+        if value.is_str() {
+            if value.as_str() is .Some(s) {
+                out.push(move s)
+            }
+        } else if value.is_array() {
+            let elems = value.elems()
+            while elems.next(value) is .Some(elem) {
+                if elem.as_str() is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode an integer or list-of-integers field into `u64`s.
+priv fn decode_u64s(node: std.json.DocNode, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if node.get(key) is .Some(value) {
+        if value.is_number() {
+            if value.as_u64() is .Some(n) {
+                out.push(n)
+            }
+        } else if value.is_array() {
+            let elems = value.elems()
+            while elems.next(value) is .Some(elem) {
+                if elem.as_u64() is .Some(n) {
+                    out.push(n)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode custom request headers from a JSON object.
+priv fn decode_headers(node: std.json.DocNode) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if node.get("headers") is .Some(value) {
+        if value.is_object() {
+            let fields = value.fields()
+            while fields.next(value) is .Some(field) {
+                let name = field.key_str()
+                if field.value.as_str() is .Some(header_value) {
+                    out.push((move name, move header_value))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode optional request method override.
+priv fn decode_method(node: std.json.DocNode) -> sherlock.model.RequestMethod {
+    if node.get("request_method") is .Some(value) {
+        if value.as_str() is .Some(name) {
+            if name == "GET" {
+                return .Get
+            }
+            if name == "HEAD" {
+                return .Head
+            }
+            if name == "POST" {
+                return .Post
+            }
+            if name == "PUT" {
+                return .Put
+            }
+        }
+    }
+    .Default
+}
+
+/// Decode one validated entry.
+priv fn decode_site(name: str, node: std.json.DocNode) -> sherlock.model.Site {
+    let url_main = match node.get("urlMain") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let url = match node.get("url") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let username_claimed = match node.get("username_claimed") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let url_probe: Option<str> = match node.get("urlProbe") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let regex_check: Option<str> = match node.get("regexCheck") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let payload_json: Option<str> = match node.get("request_payload") {
+        .Some(v) => match v.is_object() {
+            true => .Some(v.encode()),
+            false => .None,
+        },
+        .None => .None,
+    }
+    let is_nsfw: bool = match node.get("isNSFW") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    sherlock.model.Site {
+        name: name.clone(),
+        url,
+        url_main,
+        username_claimed,
+        url_probe,
+        error_types: decode_error_types(node),
+        error_msgs: decode_strings(node, "errorMsg"),
+        error_codes: decode_u64s(node, "errorCode"),
+        regex_check,
+        request_method: decode_method(node),
+        headers: decode_headers(node),
+        payload_json,
+        is_nsfw,
+        tags: decode_strings(node, "tags"),
+    }
+}
+
+/// Validate an `errorType` field (string or non-empty list of supported names).
+priv fn check_error_types(node: std.json.DocNode, has_message: bool) -> Option<str> {
+    let has_msg = has_message
+    let value = match node.get("errorType") {
+        .Some(v) => v,
+        .None => return Option.Some("missing or invalid errorType"),
+    }
+    if value.is_str() {
+        let name: str = value.as_str() ?? ""
+        if !sherlock.model.is_supported_error_type(name) {
+            return Option.Some("unknown errorType")
+        }
+        if name == "message" {
+            has_msg = true
+        }
+    } else if value.is_array() {
+        let elems = value.elems()
+        let count: u64 = 0
+        while elems.next(value) is .Some(elem) {
+            let name: str = elem.as_str() ?? ""
+            if !elem.is_str() || !sherlock.model.is_supported_error_type(name) {
+                return Option.Some("unknown errorType")
+            }
+            if name == "message" {
+                has_msg = true
+            }
+            count += 1
+        }
+        if count == 0u64 {
+            return Option.Some("missing or invalid errorType")
+        }
+    } else {
+        return Option.Some("missing or invalid errorType")
+    }
+    if has_msg {
+        let msg = match node.get("errorMsg") {
+            .Some(v) => v,
+            .None => return Option.Some("missing or invalid errorMsg"),
+        }
+        if msg.is_str() {
+            return Option.None
+        }
+        if msg.is_array() {
+            let count: u64 = 0u64
+            let elems = msg.elems()
+            while elems.next(msg) is .Some(elem) {
+                if !elem.is_str() {
+                    return Option.Some("missing or invalid errorMsg")
+                }
+                count += 1
+            }
+            if count > 0u64 {
+                return Option.None
+            }
+        }
+        return Option.Some("missing or invalid errorMsg")
+    }
+    Option.None
+}
+
+/// Return why `node` is unusable as a site entry, or `None` if it is valid.
+priv fn entry_problem(node: std.json.DocNode) -> Option<str> {
+    if !node.is_object() {
+        return Option.Some("not a JSON object")
+    }
+    for field in ["url", "urlMain", "username_claimed"] {
+        let valid = match node.get(field) {
+            .Some(v) => v.is_str(),
+            .None => false,
+        }
+        if !valid {
+            return Option.Some("missing or invalid required string")
+        }
+    }
+    if check_error_types(node, false) is .Some(reason) {
+        return Option.Some(reason)
+    }
+    if node.get("errorCode") is .Some(code) {
+        if code.is_number() {
+            if code.as_u64() is .None {
+                return Option.Some("invalid errorCode")
+            }
+        } else if code.is_array() {
+            let elems = code.elems()
+            while elems.next(code) is .Some(elem) {
+                if elem.as_u64() is .None {
+                    return Option.Some("invalid errorCode")
+                }
+            }
+        } else {
+            return Option.Some("invalid errorCode")
+        }
+    }
+    if node.get("request_method") is .Some(method) {
+        let name: str = method.as_str() ?? ""
+        if !method.is_str() || !(name == "GET" || name == "HEAD" || name == "POST" || name == "PUT") {
+            return Option.Some("unknown request_method")
+        }
+    }
+    if node.get("urlProbe") is .Some(probe) {
+        if !probe.is_str() {
+            return Option.Some("invalid urlProbe")
+        }
+    }
+    if node.get("headers") is .Some(headers) {
+        if !headers.is_object() {
+            return Option.Some("invalid headers")
+        }
+    }
+    if node.get("regexCheck") is .Some(value) {
+        if !value.is_str() {
+            return Option.Some("invalid regexCheck")
+        }
+        let pattern: str = value.as_str() ?? ""
+        if !regex_pattern_valid(pattern) {
+            return Option.Some("invalid regexCheck")
+        }
+    }
+    Option.None
+}
+
+/// Parse a Sherlock JSON manifest, skipping entries unusable in this port.
+pub fn parse_manifest(text: str) -> sherlock.model.Manifest fails { sherlock.model.ManifestError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        err => fail sherlock.model.ManifestError { detail: "invalid JSON manifest: $err" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail sherlock.model.ManifestError { detail: "manifest root must be a JSON object" }
+    }
+    let sites: Vec<sherlock.model.Site> = []
+    let issues: Vec<sherlock.model.ManifestIssue> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let name = field.key_str()
+        if name == "$$schema" {
+            continue
+        }
+        if entry_problem(field.value) is .Some(reason) {
+            issues.push(sherlock.model.ManifestIssue { name, reason })
+            continue
+        }
+        sites.push(decode_site(name, field.value))
+    }
+    sherlock.model.Manifest { sites, issues }
+}
+
+/// Parse the embedded bundled manifest (the snapshot always validates).
+pub fn bundled_manifest() -> sherlock.model.Manifest fails { sherlock.model.ManifestError } {
+    parse_manifest(sherlock.manifest.BUNDLED_JSON)?
+}

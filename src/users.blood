@@ -1,0 +1,127 @@
+/// Username input loading, `{?}` expansion and de-duplication.
+namespace sherlock.users
+
+/// User-facing input error (wraps file/stdin failures).
+pub struct InputError {
+    pub detail: str,
+}
+
+const MAX_INPUT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+const WILDCARD_SYMBOLS: [str; 3] = ["_", "-", "."]
+
+/// Read usernames from an input file, or stdin when `path` is `-`.
+pub fn read_input_file(
+    path: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { InputError } {
+    let text: str = try {
+        if path == "-" {
+            let buf = std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES)?
+            buf.to_str()?
+        } else {
+            let buf = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES)?
+            buf.to_str()?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail InputError { detail: "could not read input" },
+        std.Malformed { .. } => fail InputError { detail: "input is not valid UTF-8" },
+    }
+    parse_input_text(text)
+}
+
+/// Parse newline-delimited usernames from text (skipping BOM, blanks and `#` comments).
+pub fn parse_input_text(text: str) -> Vec<str> {
+    let body: str = if text.len() >= 3u64
+        && text.byte(0u64) == 0xefu8
+        && text.byte(1u64) == 0xbbu8
+        && text.byte(2u64) == 0xbfu8
+    {
+        text[3u64..].clone()
+    } else {
+        text.clone()
+    }
+    let names: Vec<str> = []
+    for line in body.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0u64 && !trimmed.starts_with("#") {
+            names.push(move trimmed)
+        }
+    }
+    names
+}
+
+/// Merge username groups, preserving first-seen order and de-duplicating exactly.
+pub fn merge_unique(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for name in first {
+        if !seen.contains(name) {
+            seen.insert(name.clone(), true)
+            out.push(name.clone())
+        }
+    }
+    for name in second {
+        if !seen.contains(name) {
+            seen.insert(name.clone(), true)
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Expand `{?}` to `_`, `-` and `.` for each username and de-duplicate.
+pub fn expand_wildcards(usernames: Vec<str>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for name in usernames {
+        if name.contains("{?}") {
+            for symbol in WILDCARD_SYMBOLS {
+                let expanded = std.text.replace(name, "{?}", symbol)
+                if !seen.contains(expanded) {
+                    seen.insert(expanded.clone(), true)
+                    out.push(move expanded)
+                }
+            }
+        } else if !seen.contains(name) {
+            seen.insert(name.clone(), true)
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Whether a username contains the `{?}` multi-username placeholder.
+pub fn has_wildcard(username: str) -> bool {
+    username.contains("{?}")
+}
+
+/// Redact credentials from a proxy URL for display.
+pub fn redact_proxy_credentials(proxy: str) -> str {
+    // Match upstream's greedy `^(scheme://)?.*@` replacement with "***@".
+    let at_pos: Option<u64> = try {
+        .Some(proxy.rfind("@")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let at = match at_pos {
+        .Some(i) => i,
+        .None => return proxy.clone(),
+    }
+    let scheme_end: u64 = 0u64
+    let scheme_idx: Option<u64> = try {
+        .Some(proxy.find("://")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if scheme_idx is .Some(i) && i < at {
+        scheme_end = i + 3u64
+    }
+    let out: str = std.text.with_capacity(scheme_end + 4u64 + proxy.len() - at)
+    if scheme_end > 0u64 {
+        out.push(proxy[0..scheme_end])
+    }
+    out.push("***@")
+    if at + 1u64 < proxy.len() {
+        out.push(proxy[at + 1u64..])
+    }
+    out
+}

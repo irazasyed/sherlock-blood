@@ -1,0 +1,241 @@
+/// Minimal TOML config-file support (`~/.config/sherlock-blood.toml`).
+namespace sherlock.config
+
+/// Config parse/load failure.
+pub struct ConfigError {
+    pub detail: str,
+}
+
+/// Scan raw argv for a value-taking option (before full parsing).
+pub fn find_arg_value(args: [str], option: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == option {
+            if i + 1u64 < args.len() {
+                return .Some(args[i + 1u64].clone())
+            }
+        }
+        if arg.len() > option.len() && arg.starts_with(option) && arg.byte(option.len()) == '=' {
+            return .Some(arg[option.len() + 1u64..].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Strip matching surrounding single or double quotes.
+priv fn unquote(value: str) -> str {
+    let v = value.trim()
+    if v.len() >= 2u64 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+        return v[1u64..v.len() - 1u64].clone()
+    }
+    v.clone()
+}
+
+/// Parse a boolean scalar.
+priv fn parse_bool(value: str) -> Option<bool> {
+    let v = value.trim()
+    if v == "true" || v == "1" { return .Some(true) }
+    if v == "false" || v == "0" { return .Some(false) }
+    .None
+}
+
+/// Parse an inline array of strings (`["GitHub", "GitLab"]`).
+priv fn parse_list(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = value.trim()
+    if !v.starts_with("[") || !v.ends_with("]") {
+        return out
+    }
+    let inner = v[1u64..v.len() - 1u64].trim()
+    if inner.len() == 0u64 {
+        return out
+    }
+    for part in inner.split(",") {
+        let item = unquote(part)
+        if item.len() > 0u64 {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Apply one `key = value` setting when the section is active.
+priv fn apply_setting(
+    mut opts: sherlock.cli.CliOptions,
+    key: str,
+    raw: str,
+) fails { ConfigError } {
+    let value = raw.trim()
+    let lower_key = std.text.lower(key)
+    if lower_key == "timeout" {
+        opts.timeout_seconds = try {
+            std.num.parse_f64(unquote(value))?
+        } catch {
+            std.Malformed { .. } => fail ConfigError { detail: "invalid timeout '$value'" },
+        }
+        return
+    }
+    if lower_key == "proxy" {
+        let url = unquote(value)
+        opts.proxy = if url.len() > 0u64 { Option.Some(move url) } else { Option.None }
+        return
+    }
+    if lower_key == "concurrency" || lower_key == "workers" {
+        opts.concurrency = try {
+            std.num.parse_u64(unquote(value))?
+        } catch {
+            std.Malformed { .. } => fail ConfigError { detail: "invalid $key '$value'" },
+            std.Overflow { .. } => fail ConfigError { detail: "invalid $key '$value'" },
+        }
+        return
+    }
+    if lower_key == "retries" {
+        opts.retries = try { std.num.parse_u64(unquote(value))? } catch {
+            std.Malformed { .. } => fail ConfigError { detail: "invalid retries '$value'" },
+            std.Overflow { .. } => fail ConfigError { detail: "invalid retries '$value'" },
+        }
+        return
+    }
+    if lower_key == "retry_backoff_ms" {
+        opts.retry_backoff_ms = try { std.num.parse_u64(unquote(value))? } catch {
+            std.Malformed { .. } => fail ConfigError { detail: "invalid retry_backoff_ms '$value'" },
+            std.Overflow { .. } => fail ConfigError { detail: "invalid retry_backoff_ms '$value'" },
+        }
+        return
+    }
+    if lower_key == "rate_limit_ms" {
+        opts.rate_limit_ms = try { std.num.parse_u64(unquote(value))? } catch {
+            std.Malformed { .. } => fail ConfigError { detail: "invalid rate_limit_ms '$value'" },
+            std.Overflow { .. } => fail ConfigError { detail: "invalid rate_limit_ms '$value'" },
+        }
+        return
+    }
+    if lower_key == "transport" {
+        let v = unquote(value)
+        if v == "native" { opts.transport = .Native }
+        else if v == "curl" { opts.transport = .Curl }
+        else if v == "auto" { opts.transport = .Auto }
+        else { fail ConfigError { detail: "invalid transport '$v'" } }
+        return
+    }
+    if lower_key == "format" {
+        let v = unquote(value)
+        if v == "text" { opts.format = .Text }
+        else if v == "json" { opts.format = .Json }
+        else if v == "jsonl" { opts.format = .Jsonl }
+        else { fail ConfigError { detail: "invalid format '$v'" } }
+        return
+    }
+    if lower_key == "no_color" {
+        opts.no_color = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "quiet" {
+        opts.quiet = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "explain" {
+        opts.explain = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "print_all" {
+        opts.print_all = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "nsfw" {
+        opts.nsfw = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "local" {
+        opts.local = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "ignore_exclusions" {
+        opts.ignore_exclusions = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "fail_if_found" {
+        opts.fail_if_found = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "fail_if_all_failed" {
+        opts.fail_if_all_failed = parse_bool(value) ?? false
+        return
+    }
+    if lower_key == "filename_prefix" {
+        opts.filename_prefix = unquote(value)
+        return
+    }
+    if lower_key == "cache" {
+        let p = unquote(value)
+        opts.cache = if p.len() > 0u64 { Option.Some(move p) } else { Option.None }
+        return
+    }
+    if lower_key == "tags" {
+        opts.tags = parse_list(value)
+        return
+    }
+    if lower_key == "exclude_tags" {
+        opts.exclude_tags = parse_list(value)
+        return
+    }
+    if lower_key == "sites" {
+        opts.site_list = parse_list(value)
+        return
+    }
+    fail ConfigError { detail: "unknown config key '$key'" }
+}
+
+/// Load config defaults; missing default file is fine, missing explicit file errors.
+pub fn load(explicit: Option<str>, profile: Option<str>) -> sherlock.cli.CliOptions needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let path: str = if explicit is .Some(p) {
+        p.clone()
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(home) => std.path.join(std.path.join(home, ".config"), "sherlock-blood.toml"),
+            .None => return sherlock.cli.CliOptions {},
+        }
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            if explicit is .Some(_) {
+                fail ConfigError { detail: "could not read config '$path'" }
+            }
+            return sherlock.cli.CliOptions {}
+        },
+        std.Malformed { .. } => fail ConfigError { detail: "config '$path' is not valid UTF-8" },
+    }
+    let opts = sherlock.cli.CliOptions { config: explicit.clone(), profile: profile.clone() }
+    let section: str = ""
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.len() == 0u64 || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = std.text.lower(line[1u64..line.len() - 1u64].trim())
+            continue
+        }
+        let eq: Option<u64> = try {
+            Option.Some(line.find("=")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let .Some(at) = eq else { continue }
+        let key = line[0..at].trim()
+        let raw_value = line[at + 1u64..].trim()
+        let active: bool = section.len() == 0u64
+            || section == "global"
+            || (section.starts_with("profile.") && profile is .Some(want) && section == "profile.$want")
+            || (section.starts_with("profiles.") && profile is .Some(want) && section == "profiles.$want")
+            || ((section == "profile.default" || section == "profiles.default") && profile is .None)
+        if active {
+            apply_setting(mut opts, key, raw_value)?
+        }
+    }
+    opts
+}

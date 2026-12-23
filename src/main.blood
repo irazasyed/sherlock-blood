@@ -1,0 +1,21 @@
+/// Sherlock (Blood port) entry point.
+namespace sherlock
+
+/// Run the CLI with live host networking.
+///
+/// Uses the Reactor client with cleartext HTTP and private-IP dialing enabled:
+/// upstream Sherlock also probes `http://` targets and local hosts.
+pub fn main() -> u8 {
+    let reactor_config = http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(reactor_config),
+    } {
+        let args = std.os.args()
+        sherlock.app.run(args)
+    }
+}

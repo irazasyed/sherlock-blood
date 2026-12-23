@@ -1,0 +1,151 @@
+/// Tests for manifest parsing and preflight username checks.
+namespace sherlock.sites
+
+priv fn bundled() -> sherlock.model.Manifest fails { sherlock.model.ManifestError } {
+    parse_manifest(sherlock.manifest.BUNDLED_JSON)?
+}
+
+test "bundled manifest parses all entries" {
+    let manifest = bundled()?
+    assert manifest.issues.len() == 0u64
+    assert manifest.sites.len() == sherlock.manifest.BUNDLED_SITE_COUNT
+}
+
+test "bundled manifest exposes key sites" {
+    let manifest = bundled()?
+    for s in manifest.sites {
+        if s.name == "GitHub" {
+            assert s.url == "https://www.github.com/{}"
+            assert s.error_types.status_code
+            assert !s.error_types.message
+            assert s.is_nsfw == false
+        }
+        if s.name == "E621" {
+            assert s.is_nsfw == true
+            assert s.error_types.message
+            assert s.error_msgs.len() == 2u64
+        }
+    }
+}
+
+test "parse_manifest decodes rich fields" {
+    let json = r#"{
+        "Example": {
+            "url": "https://example.test/{}",
+            "urlMain": "https://example.test",
+            "username_claimed": "alice",
+            "errorType": ["message", "status_code"],
+            "errorMsg": ["nope", "gone"],
+            "errorCode": [404, 410],
+            "urlProbe": "https://example.test/api/{}",
+            "regexCheck": "^[a-z]+$",
+            "request_method": "POST",
+            "headers": {"X-Test": "yes"},
+            "request_payload": {"name": "{}"},
+            "isNSFW": true
+        }
+    }"#
+    let manifest = parse_manifest(json)?
+    assert manifest.issues.len() == 0u64
+    assert manifest.sites.len() == 1u64
+    let site = manifest.sites[0u64]
+    assert site.error_types.message
+    assert site.error_types.status_code
+    assert !site.error_types.response_url
+    assert site.error_msgs.len() == 2u64
+    assert site.error_codes.len() == 2u64
+    assert site.url_probe is .Some("https://example.test/api/{}")
+    assert site.regex_check is .Some("^[a-z]+$")
+    assert site.request_method is .Post
+    assert site.headers.len() == 1u64
+    assert site.payload_json is .Some("{\"name\":\"{}\"}")
+    assert site.is_nsfw
+}
+
+test "unusable entries are skipped without dropping good ones" {
+    let json = r#"{
+        "$schema": "ignored",
+        "Good": {
+            "url": "https://good.test/{}",
+            "urlMain": "https://good.test",
+            "username_claimed": "ok",
+            "errorType": "status_code"
+        },
+        "NoUrl": {
+            "urlMain": "https://bad.test",
+            "username_claimed": "ok",
+            "errorType": "status_code"
+        },
+        "BadType": {
+            "url": "https://bad.test/{}",
+            "urlMain": "https://bad.test",
+            "username_claimed": "ok",
+            "errorType": "telepathy"
+        },
+        "BadRegex": {
+            "url": "https://bad.test/{}",
+            "urlMain": "https://bad.test",
+            "username_claimed": "ok",
+            "errorType": "status_code",
+            "regexCheck": "("
+        }
+    }"#
+    let manifest = parse_manifest(json)?
+    assert manifest.sites.len() == 1u64
+    assert manifest.sites[0u64].name == "Good"
+    assert manifest.issues.len() == 3u64
+}
+
+test "username encoding and interpolation match Sherlock" {
+    assert encoded_username("a b/c?") == "a%20b%2Fc%3F"
+    assert profile_url(
+        sherlock.model.Site { name: "X", url: "https://x.test/users/{}", url_main: "", username_claimed: "" },
+        "a b",
+    ) == "https://x.test/users/a%20b"
+}
+
+test "host validity rejects invalid DNS labels and empty hosts" {
+    assert url_host_is_valid("https://github.com/alice")
+    assert !url_host_is_valid("https://alice..empretienda.com.ar/x")
+    assert url_host_is_valid("https://-bad-.test/x")
+    assert !url_host_is_valid("https:///nohost")
+    assert !url_host_is_valid("https://exa%20mple.test/x")
+    assert url_host_is_valid("https://example.test:/x")
+}
+
+test "gate rejects empty usernames, regex mismatches and bad hosts" {
+    let site = sherlock.model.Site {
+        name: "X",
+        url: "https://{}.example.test/",
+        url_main: "https://example.test",
+        username_claimed: "alice",
+        regex_check: .Some("^[a-z]+$"),
+    }
+    assert site_allows_username(site, "alice")
+    assert !site_allows_username(site, "")
+    assert !site_allows_username(site, "Alice1")
+    assert !site_allows_username(site, "a b")
+    // Dot becomes part of the host, producing an empty DNS label.
+    let dot_host = sherlock.model.Site {
+        name: "D",
+        url: "https://{}.example.test/",
+        url_main: "https://example.test",
+        username_claimed: "alice",
+    }
+    assert !site_allows_username(dot_host, "alice.")
+}
+
+test "PCRE fallback evaluates lookahead regex gates" {
+    let github_pattern = "^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$"
+    let site = sherlock.model.Site {
+        name: "GitHubLike",
+        url: "https://www.github.com/{}",
+        url_main: "https://www.github.com/",
+        username_claimed: "blue",
+        regex_check: .Some(github_pattern),
+    }
+    assert site_allows_username(site, "alice")
+    assert site_allows_username(site, "alice-1")
+    assert !site_allows_username(site, "alice-")
+    assert !site_allows_username(site, "-alice")
+}

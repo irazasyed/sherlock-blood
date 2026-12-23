@@ -1,0 +1,836 @@
+/// CLI orchestration and terminal output for Sherlock.
+namespace sherlock.app
+
+const RESET: str = "\x1b[0m"
+const BRIGHT: str = "\x1b[1m"
+const RED: str = "\x1b[31m"
+const GREEN: str = "\x1b[32m"
+const YELLOW: str = "\x1b[33m"
+const WHITE: str = "\x1b[37m"
+
+/// Best-effort stdout write; returns false on I/O failure.
+fn write_out(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Best-effort stdout line.
+fn out_line(text: str) -> bool needs { std.sys.Stdio } {
+    let line = text.clone()
+    line.push("\n")
+    write_out(line)
+}
+
+/// Print manifest loading issues in upstream style.
+fn report_manifest_issues(manifest: sherlock.model.Manifest) needs { std.sys.Stdio } {
+    if manifest.issues.len() == 0u64 {
+        return
+    }
+    let shown: str = ""
+    let count: u64 = 0u64
+    for issue in manifest.issues {
+        if count < 5u64 {
+            if count > 0u64 {
+                shown.push(", ")
+            }
+            shown.push(issue.name)
+            shown.push(" (")
+            shown.push(issue.reason)
+            shown.push(")")
+        }
+        count += 1u64
+    }
+    if manifest.issues.len() > 5u64 {
+        shown.push(" and ")
+        shown.push_u64(manifest.issues.len() - 5u64)
+        shown.push(" more")
+    }
+    let line = "Warning: Skipping "
+    line.push_u64(manifest.issues.len())
+    line.push(" site(s) this version of Sherlock cannot check: ")
+    line.push(shown)
+    line.push(". Updating Sherlock may help.")
+    let _ = out_line(line)
+}
+
+/// Recursively create a directory, ignoring an existing directory.
+fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len() == 0u64 || path == "." || path == "/" {
+        return
+    }
+    let done: Option<()> = try {
+        std.sys.Fs.create_dir(path)?
+        Option.Some(())
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => Option.None,
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let parent_opt: Option<str> = try {
+                Option.Some(std.path.parent(path)?)
+            } catch {
+                NotFound { .. } => Option.None,
+            }
+            if parent_opt is .Some(parent) {
+                if parent.len() > 0u64 && parent != path {
+                    ensure_dir(parent)?
+                }
+            }
+            try {
+                std.sys.Fs.create_dir(path)?
+                Option.Some(())
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => Option.None,
+                err => fail err,
+            }
+        },
+        err => fail err,
+    }
+    let _ = done
+}
+
+/// Resolve one report path, printing a path error and returning `None`.
+fn resolve_report_path(
+    username: str,
+    extension: str,
+    opts: sherlock.cli.CliOptions,
+) -> Option<str> needs { std.sys.Stdio } {
+    let resolved: Option<str> = try {
+        Option.Some(sherlock.report.report_path(
+            username,
+            extension,
+            opts.output,
+            opts.folderoutput,
+            opts.filename_prefix,
+        )?)
+    } catch {
+        sherlock.report.PathError { detail } => {
+            std.sys.Stdio.eprintln("Error: $detail")
+            Option.None
+        },
+    }
+    resolved
+}
+
+/// Write every enabled report for one username; returns false when any write failed.
+fn write_reports(
+    opts: sherlock.cli.CliOptions,
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok: bool = true
+    let structured_out: bool = (opts.format is .Json || opts.format is .Jsonl) && opts.output is .Some(_)
+    let any_format: bool = opts.txt || opts.csv || opts.xlsx || opts.html || structured_out
+        || (opts.output is .Some(_) && opts.format is .Text)
+    if !any_format {
+        return true
+    }
+    if opts.folderoutput is .Some(folder) {
+        try {
+            ensure_dir(folder)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Error: could not create output directory '$folder'")
+                return false
+            },
+        }
+    }
+    let write_txt: bool = opts.txt
+        || (opts.output is .Some(_) && opts.format is .Text && !opts.csv && !opts.xlsx && !opts.html)
+
+    if write_txt {
+        let path_opt = resolve_report_path(username, "txt", opts)
+        if path_opt is .Some(path) {
+            try {
+                sherlock.report.write_txt_report(path, username, results)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Error: could not write txt report to '$path'")
+                    ok = false
+                },
+            }
+        } else {
+            ok = false
+        }
+    }
+
+    if opts.csv {
+        let path_opt = resolve_report_path(username, "csv", opts)
+        if path_opt is .Some(path) {
+            try {
+                sherlock.report.write_csv_report(
+                    path,
+                    username,
+                    results,
+                    sherlock.report.ReportOptions {
+                        print_found: opts.print_found,
+                        print_all: opts.print_all,
+                    },
+                )?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Error: could not write csv report to '$path'")
+                    ok = false
+                },
+            }
+        } else {
+            ok = false
+        }
+    }
+
+    if opts.xlsx {
+        let path_opt = resolve_report_path(username, "xlsx", opts)
+        if path_opt is .Some(path) {
+            try {
+                sherlock.report.write_xlsx_report(
+                    path,
+                    username,
+                    results,
+                    sherlock.report.ReportOptions {
+                        print_found: opts.print_found,
+                        print_all: opts.print_all,
+                    },
+                )?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Error: could not write xlsx report to '$path'")
+                    ok = false
+                },
+                err => {
+                    let _ = err
+                    std.sys.Stdio.eprintln("Error: could not write xlsx report to '$path'")
+                    ok = false
+                },
+            }
+        } else {
+            ok = false
+        }
+    }
+
+    if opts.html {
+        let path_opt = resolve_report_path(username, "html", opts)
+        if path_opt is .Some(path) {
+            try {
+                sherlock.report.write_html_report(path, username, results)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Error: could not write html report to '$path'")
+                    ok = false
+                },
+            }
+        } else {
+            ok = false
+        }
+    }
+
+    if structured_out {
+        if opts.output is .Some(path) {
+            try {
+                if opts.format is .Json {
+                    sherlock.report.write_json_report(path, username, results)?
+                } else {
+                    sherlock.report.write_jsonl_report(path, results)?
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Error: could not write json report to '$path'")
+                    ok = false
+                },
+            }
+        }
+    }
+    ok
+}
+
+/// Open a URL with the platform browser launcher (best effort).
+fn open_browser(url: str) needs { std.sys.Process } {
+    let program: str = match std.os.target() {
+        .MacOs => "open",
+        .Linux => "xdg-open",
+        _ => return,
+    }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, url)
+    let ran: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.sys.Nonzero { .. } => Option.None,
+    }
+    let _ = ran
+}
+
+/// Print the scan header for one username.
+fn notify_start(username: str, target_count: u64, color_on: bool) needs { std.sys.Stdio } {
+    let line = ""
+    if color_on {
+        line.push(BRIGHT)
+        line.push(GREEN)
+    }
+    line.push("[")
+    if color_on {
+        line.push(YELLOW)
+    }
+    line.push("*")
+    if color_on {
+        line.push(GREEN)
+    }
+    line.push("] Checking username")
+    if color_on {
+        line.push(WHITE)
+    }
+    line.push(" ")
+    line.push(username)
+    if color_on {
+        line.push(GREEN)
+    }
+    line.push(" on ")
+    line.push_u64(target_count)
+    if target_count == 1u64 {
+        line.push(" target:")
+    } else {
+        line.push(" targets:")
+    }
+    if color_on {
+        line.push(RESET)
+    }
+    let _ = out_line(line)
+    let _ = out_line("")
+}
+
+/// Print the upstream finish banner.
+fn notify_finish(found_count: u64, color_on: bool) needs { std.sys.Stdio } {
+    let line = ""
+    if color_on {
+        line.push(BRIGHT)
+        line.push(GREEN)
+    }
+    line.push("[")
+    if color_on {
+        line.push(YELLOW)
+    }
+    line.push("*")
+    if color_on {
+        line.push(GREEN)
+    }
+    line.push("] Search completed with")
+    if color_on {
+        line.push(WHITE)
+    }
+    line.push(" ")
+    line.push_u64(found_count)
+    line.push(" ")
+    if color_on {
+        line.push(GREEN)
+    }
+    line.push("results")
+    if color_on {
+        line.push(RESET)
+    }
+    let _ = out_line(line)
+}
+
+/// Print missing-site diagnostics with close-match suggestions.
+fn report_site_selection(
+    missing: Vec<str>,
+    available_names: Vec<str>,
+) needs { std.sys.Stdio } {
+    if missing.len() > 0u64 {
+        let line = "Error: Desired sites not found: "
+        for i in 0..missing.len() {
+            if i > 0u64 {
+                line.push(", ")
+            }
+            line.push(sherlock.cli.py_quote(missing[i]))
+        }
+        line.push(".")
+        let _ = out_line(line)
+        for name in missing {
+            let suggestions = sherlock.sources.suggest_sites(name, available_names)
+            if suggestions.len() > 0u64 {
+                let sline = "For "
+                sline.push(sherlock.cli.py_quote(name))
+                sline.push(": Did you mean ")
+                for i in 0..suggestions.len() {
+                    if i > 0u64 {
+                        sline.push(", ")
+                    }
+                    sline.push(sherlock.cli.py_quote(suggestions[i]))
+                }
+                sline.push("?")
+                let _ = out_line(sline)
+            }
+        }
+    }
+}
+
+/// Run environment diagnostics for `--doctor`.
+fn run_doctor() -> u8 needs {
+    http.Client,
+    std.sys.Stdio,
+    std.sys.Process,
+} {
+    let failures: u64 = 0u64
+    let embedded_ok: bool = try {
+        let m = sherlock.sites.parse_manifest(sherlock.manifest.BUNDLED_JSON)?
+        if m.sites.len() == sherlock.manifest.BUNDLED_SITE_COUNT && m.issues.len() == 0u64 {
+            let _ = out_line("[ok] embedded manifest: ${m.sites.len()} sites")
+            true
+        } else {
+            let _ = out_line("[fail] embedded manifest: unexpected parse result")
+            false
+        }
+    } catch {
+        sherlock.model.ManifestError { detail } => {
+            let _ = out_line("[fail] embedded manifest: $detail")
+            false
+        },
+    }
+    if !embedded_ok { failures += 1u64 }
+
+    let remote: bool = try {
+        let res = sherlock.sources.fetch_text(sherlock.sources.MANIFEST_URL, 10_000u64)?
+        if res.status == 200u16 {
+            let _ = out_line("[ok] remote manifest: HTTP 200 (${res.body.len()} bytes)")
+            true
+        } else {
+            let _ = out_line("[fail] remote manifest: HTTP ${res.status}")
+            false
+        }
+    } catch {
+        sherlock.sources.SourceError { detail } => {
+            let _ = out_line("[fail] remote manifest: $detail")
+            false
+        },
+    }
+    if !remote { failures += 1u64 }
+
+    let exclusions: bool = try {
+        let res = sherlock.sources.fetch_text(sherlock.sources.EXCLUSIONS_URL, 10_000u64)?
+        if res.status == 200u16 {
+            let _ = out_line("[ok] exclusions: HTTP 200")
+            true
+        } else {
+            let _ = out_line("[fail] exclusions: HTTP ${res.status}")
+            false
+        }
+    } catch {
+        sherlock.sources.SourceError { detail } => {
+            let _ = out_line("[fail] exclusions: $detail")
+            false
+        },
+    }
+    if !exclusions { failures += 1u64 }
+
+    let curl_ok: bool = try {
+        let cmd = std.sys.command("curl")
+        std.sys.arg(mut cmd, "--version")
+        let out = std.sys.run_bytes(cmd, 65_536u64)?
+        if out.stdout.len() > 0u64 {
+            let _ = out_line("[ok] curl transport: available")
+            true
+        } else {
+            let _ = out_line("[fail] curl transport: empty response")
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = out_line("[warn] curl transport: not installed (needed for --proxy/--transport curl)")
+            true
+        },
+    }
+    let _ = curl_ok
+    if failures == 0u64 {
+        let _ = out_line("Doctor: all core checks passed")
+        0u8
+    } else {
+        let _ = out_line("Doctor: $failures check(s) failed")
+        1u8
+    }
+}
+
+/// Execute `--check-sites` live regression checks on a bounded subset.
+fn run_check_sites(
+    opts: sherlock.cli.CliOptions,
+    sites: Vec<sherlock.model.Site>,
+    base_options: sherlock.probe.ProbeOptions,
+) -> u8 needs {
+    http.Client,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} {
+    let limit: u64 = if opts.limit == 0u64 { 20u64 } else { opts.limit }
+    let count: u64 = if limit < sites.len() { limit } else { sites.len() }
+    let check_options = sherlock.probe.ProbeOptions {
+        timeout: base_options.timeout,
+        dump_response: false,
+        max_in_flight: 1u64,
+        retries: base_options.retries,
+        retry_backoff_ms: base_options.retry_backoff_ms,
+        rate_limit_ms: base_options.rate_limit_ms,
+        transport: base_options.transport,
+        notify: sherlock.output.NotifyOptions {},
+    }
+    let failures: u64 = 0u64
+    let warnings: u64 = 0u64
+    let line0 = "Checking $count site(s) with claimed and synthetic unclaimed usernames:"
+    let _ = out_line(line0)
+    for i in 0..count {
+        if sites.get_view(i) is .Some(site) {
+            let positive_name: str = if site.username_claimed.len() > 0u64 {
+                site.username_claimed.clone()
+            } else {
+                "blue"
+            }
+            let pos_sites: Vec<sherlock.model.Site> = [site.to_owned()]
+            let pos_res = sherlock.probe.probe_sites(positive_name, pos_sites, check_options, opts.proxy)
+            let pos_status = pos_res[0u64].status
+            let neg_sites: Vec<sherlock.model.Site> = [site.to_owned()]
+            let neg_res = sherlock.probe.probe_sites("sherlockbloodcheck0000", neg_sites, check_options, opts.proxy)
+            let neg_status = neg_res[0u64].status
+
+            let pos_label = pos_status.label()
+            let neg_label = neg_status.label()
+            let pos_ok: bool = pos_status is .Claimed
+            let neg_ok: bool = neg_status is .Available
+            let verdict: str = if pos_ok && neg_ok {
+                "PASS"
+            } else if pos_status is .Available || neg_status is .Claimed {
+                failures += 1u64
+                "FAIL"
+            } else {
+                warnings += 1u64
+                "WARN"
+            }
+            let line = "[$verdict] ${site.name} positive=$pos_label negative=$neg_label"
+            let _ = out_line(line)
+        }
+    }
+    let summary = "check-sites: $failures failed, $warnings inconclusive, $count checked"
+    let _ = out_line(summary)
+    if failures > 0u64 { 1u8 } else { 0u8 }
+}
+
+/// Run the Sherlock CLI inside the provided host services; returns process exit status.
+pub fn run(args: Vec<str>) -> u8 needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} {
+    // 1. Load config defaults, then parse CLI flags on top (CLI wins).
+    let config_path = sherlock.config.find_arg_value(args, "--config")
+    let profile = sherlock.config.find_arg_value(args, "--profile")
+    let base_opts: sherlock.cli.CliOptions = try {
+        sherlock.config.load(config_path, profile)?
+    } catch {
+        sherlock.config.ConfigError { detail } => {
+            std.sys.Stdio.eprintln("sherlock: config error: $detail")
+            return 1u8
+        },
+    }
+    let opts: sherlock.cli.CliOptions = try {
+        sherlock.cli.parse_args_with(args, base_opts)?
+    } catch {
+        sherlock.cli.CliError { detail } => {
+            write_out(sherlock.cli.usage_text())
+            std.sys.Stdio.eprintln("sherlock: error: $detail")
+            return 1u8
+        },
+    }
+    if opts.help {
+        let _ = write_out(sherlock.cli.help_text())
+        return 0u8
+    }
+    if opts.version {
+        out_line("Sherlock v${sherlock.sources.VERSION}")
+        return 0u8
+    }
+    if opts.completion is .Some(shell) {
+        if sherlock.cli.completion_script(shell) is .Some(script) {
+            let _ = write_out(script)
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("sherlock: error: unsupported completion shell '$shell' (use bash, zsh, or fish)")
+        return 1u8
+    }
+    if opts.man {
+        let _ = write_out(sherlock.cli.man_page())
+        return 0u8
+    }
+    if opts.doctor {
+        return run_doctor()
+    }
+
+    // 2. Gather usernames from argv and --input-file (skipped for --check-sites).
+    let all_usernames: Vec<str> = if opts.check_sites {
+        ["check-sites"]
+    } else {
+        let cli_names: Vec<str> = []
+        for name in opts.usernames {
+            cli_names.push(name.clone())
+        }
+        let base_usernames: Vec<str> = if opts.input_file is .Some(path) {
+            let file_names = try {
+                sherlock.users.read_input_file(path)?
+            } catch {
+                sherlock.users.InputError { detail } => {
+                    write_out(sherlock.cli.usage_text())
+                    std.sys.Stdio.eprintln("sherlock: error: could not read $path: $detail")
+                    return 1u8
+                },
+            }
+            sherlock.users.merge_unique(cli_names, file_names)
+        } else {
+            sherlock.users.merge_unique(cli_names, [])
+        }
+        if base_usernames.len() == 0u64 {
+            write_out(sherlock.cli.usage_text())
+            std.sys.Stdio.eprintln("sherlock: error: the following arguments are required: USERNAMES")
+            return 1u8
+        }
+        sherlock.users.expand_wildcards(base_usernames)
+    }
+
+    // 3. Validate option combinations before any network activity.
+    if !opts.check_sites {
+        if sherlock.cli.validate_options(opts, all_usernames) is .Some(message) {
+            let _ = out_line(message)
+            return 1u8
+        }
+    }
+
+    let human_output: bool = opts.format is .Text && !opts.quiet
+    let jsonl_output: bool = opts.format is .Jsonl
+    if human_output {
+        sherlock.output.print_banner(!opts.no_color)
+    }
+
+    // 4. Update notice (best effort, text mode only).
+    let skip_update_check: bool = std.sys.Env.var("SHERLOCK_DISABLE_UPDATE_CHECK") is .Some(flag)
+        && flag == "1"
+    if !skip_update_check && human_output {
+        let notice = sherlock.sources.update_notice()
+        if notice.len() > 0u64 {
+            let _ = out_line(notice)
+        }
+    }
+
+    // 5. Proxy banner/redaction.
+    if opts.proxy is .Some(proxy) {
+        if human_output {
+            let _ = out_line("Using the proxy: ${sherlock.users.redact_proxy_credentials(proxy)}")
+            let _ = out_line("Transport: curl (proxy mode)")
+        }
+    }
+
+    // 6. Load and filter the site manifest.
+    let manifest = try {
+        sherlock.sources.load_manifest(opts)?
+    } catch {
+        sherlock.sources.SourceError { detail } => {
+            if human_output || opts.format is .Json {
+                let _ = out_line("ERROR:  $detail")
+            } else {
+                std.sys.Stdio.eprintln("ERROR:  $detail")
+            }
+            return 1u8
+        },
+    }
+    if human_output {
+        report_manifest_issues(manifest)
+    }
+    let available_names: Vec<str> = []
+    for site in manifest.sites {
+        available_names.push(site.name.clone())
+    }
+    let (sites, missing) = sherlock.sources.filter_sites(move manifest, opts)
+    if human_output || opts.format is .Json {
+        report_site_selection(missing, available_names)
+    }
+    if sites.len() == 0u64 {
+        if opts.site_list.len() == 0u64 && opts.tags.len() == 0u64 {
+            if human_output || opts.format is .Json {
+                let _ = out_line("Error: No sites available to search.")
+            }
+        }
+        return 1u8
+    }
+
+    // 7. Build probe configuration.
+    let timeout_ms_f = opts.timeout_seconds * 1000.0
+    let timeout_ms: u64 = if timeout_ms_f >= 1.0 { timeout_ms_f.to_u64() } else { 1u64 }
+    let workers: u64 = if sites.len() < opts.concurrency { sites.len() } else { opts.concurrency }
+    let transport_mode: sherlock.probe.TransportMode = match opts.transport {
+        .Native => .Native,
+        .Curl => .Curl,
+        .Auto => .Auto,
+    }
+    let default_progress: bool = human_output && !opts.no_progress && std.sys.Stdio.is_tty(2)
+    let notify_options = sherlock.output.NotifyOptions {
+        enabled: human_output || jsonl_output,
+        verbose: opts.verbose,
+        print_all: opts.print_all,
+        color_on: !opts.no_color,
+        explain: opts.explain,
+        jsonl: jsonl_output,
+        progress: opts.progress || opts.dashboard || default_progress,
+        dashboard: opts.dashboard,
+    }
+    let probe_options = sherlock.probe.ProbeOptions {
+        timeout: http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        },
+        dump_response: opts.dump_response,
+        max_in_flight: workers,
+        retries: opts.retries,
+        retry_backoff_ms: opts.retry_backoff_ms,
+        rate_limit_ms: opts.rate_limit_ms,
+        transport: transport_mode,
+        notify: notify_options,
+    }
+
+    if opts.check_sites {
+        return run_check_sites(opts, sites, probe_options)
+    }
+
+    // 8. Probe usernames sequentially; each username streams sites concurrently.
+    let cached_all: Map<str, sherlock.model.SiteResult> = if opts.cache is .Some(path) && !opts.refresh {
+        sherlock.cache.load_map(path)
+    } else {
+        Map.new()
+    }
+    let color_on: bool = !opts.no_color
+    let write_failed: bool = false
+    let any_found: bool = false
+    let all_failed_seen: bool = false
+
+    for username in all_usernames {
+        if human_output {
+            notify_start(username, sites.len(), color_on)
+        }
+
+        // Apply result cache when enabled.
+        let to_probe: Vec<sherlock.model.Site> = []
+        let cached_for_user: Map<str, sherlock.model.SiteResult> = Map.new()
+        if opts.cache is .Some(_) && !opts.refresh && cached_all.len() > 0u64 {
+            for site in sites {
+                let key = username.clone()
+                key.push("|")
+                key.push(site.name)
+                if cached_all.lookup(key) is .Some(cached) {
+                    cached_for_user.insert(site.name.clone(), move cached)
+                } else {
+                    to_probe.push(site.clone())
+                }
+            }
+            if notify_options.enabled {
+                for site in sites {
+                    if cached_for_user.lookup(site.name) is .Some(cached) {
+                        sherlock.output.notify_result(cached, notify_options)
+                    }
+                }
+            }
+        } else {
+            for site in sites {
+                to_probe.push(site.clone())
+            }
+        }
+
+        if notify_options.progress || notify_options.dashboard {
+            sherlock.output.notify_progress(
+                0u64,
+                sites.len(),
+                0u64,
+                0u64,
+                notify_options.dashboard,
+            )
+        }
+        let fresh = sherlock.probe.probe_sites(username, to_probe, probe_options, opts.proxy)
+        if opts.cache is .Some(path) && fresh.len() > 0u64 {
+            try {
+                sherlock.cache.save_results(path, fresh)?
+            } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("Warning: could not write cache '$path'"),
+            }
+        }
+
+        // Merge fresh + cached results in original manifest order.
+        let fresh_map: Map<str, sherlock.model.SiteResult> = Map.new()
+        for item in move fresh {
+            fresh_map.insert(item.site_name.clone(), move item)
+        }
+        let results: Vec<sherlock.model.SiteResult> = []
+        for site in sites {
+            if fresh_map.remove(site.name.clone()) is .Some(result) {
+                results.push(move result)
+            } else if cached_for_user.lookup(site.name) is .Some(result) {
+                results.push(move result)
+            }
+        }
+
+        let found_count: u64 = 0u64
+        for result in results {
+            if result.status is .Claimed {
+                found_count += 1u64
+                if opts.browse {
+                    open_browser(result.url_user)
+                }
+            }
+        }
+        if found_count > 0u64 {
+            any_found = true
+        }
+        let total_queries: u64 = 0u64
+        let failed_queries: u64 = 0u64
+        for result in results {
+            if result.status != .Illegal {
+                total_queries += 1u64
+            }
+            if result.status is .Unknown || result.status is .Waf {
+                failed_queries += 1u64
+            }
+        }
+        if total_queries > 0u64 && failed_queries == total_queries {
+            all_failed_seen = true
+            if human_output && !opts.print_all {
+                std.sys.Stdio.eprintln(
+                    "[!] Warning: all $total_queries site queries failed (errors/timeouts) - check network/proxy, or use --print-all for per-site details.",
+                )
+            }
+        }
+        if !write_reports(opts, username, results) {
+            write_failed = true
+        }
+        if opts.format is .Json && opts.output is .None {
+            let json_text = sherlock.report.results_json(username, results)
+            let _ = out_line(json_text)
+        }
+        if human_output {
+            let _ = out_line("")
+            notify_finish(found_count, color_on)
+        }
+    }
+    if write_failed {
+        return 1u8
+    }
+    if opts.fail_if_found && any_found {
+        return 2u8
+    }
+    if opts.fail_if_all_failed && all_failed_seen {
+        return 4u8
+    }
+    0u8
+}

@@ -1,0 +1,339 @@
+/// Result-line formatting for live terminal updates.
+namespace sherlock.output
+
+const RESET: str = "\x1b[0m"
+const BRIGHT: str = "\x1b[1m"
+const RED: str = "\x1b[31m"
+const GREEN: str = "\x1b[32m"
+const YELLOW: str = "\x1b[33m"
+const WHITE: str = "\x1b[37m"
+
+/// Terminal notification settings captured by the probe scheduler.
+@derive(Copy)
+pub struct NotifyOptions {
+    pub enabled: bool = false,
+    pub verbose: bool = false,
+    pub print_all: bool = false,
+    pub color_on: bool = true,
+    pub explain: bool = false,
+    pub jsonl: bool = false,
+    pub progress: bool = false,
+    pub dashboard: bool = false,
+}
+
+priv fn out_line(text: str) needs { std.sys.Stdio } {
+    let line = text.clone()
+    line.push("\n")
+    let _ = try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Serialize one result as a compact JSON object for `--format jsonl`.
+pub fn result_json(result: sherlock.model.SiteResult) -> str {
+    let out = std.text.with_capacity(256u64)
+    out.push("{\"username\":")
+    out.push(std.json.encode(result.username))
+    out.push(",\"site\":")
+    out.push(std.json.encode(result.site_name))
+    out.push(",\"url_main\":")
+    out.push(std.json.encode(result.url_main))
+    out.push(",\"url_user\":")
+    out.push(std.json.encode(result.url_user))
+    out.push(",\"status\":")
+    out.push(std.json.encode(result.status.label()))
+    out.push(",\"http_status\":")
+    if result.http_status is .Some(code) {
+        out.push_u64(code.to_u64())
+    } else {
+        out.push("null")
+    }
+    out.push(",\"query_time_ms\":")
+    if result.query_time_ms is .Some(ms) {
+        out.push_u64(ms)
+    } else {
+        out.push("null")
+    }
+    out.push(",\"context\":")
+    if result.context is .Some(ctx) {
+        out.push(std.json.encode(ctx))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"evidence\":")
+    out.push(std.json.encode(result.evidence))
+    out.push("}")
+    out
+}
+
+/// Clear the active progress line on stderr before printing a result line.
+pub fn clear_progress() needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes("\r\x1b[2K")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Show a concise live progress line on stderr.
+pub fn notify_progress(
+    done: u64,
+    total: u64,
+    found: u64,
+    elapsed_ms: u64,
+    dashboard: bool,
+) needs { std.sys.Stdio } {
+    let line = ""
+    if dashboard {
+        line.push("\r\x1b[2K\x1b[1;36mSHERLOCK BLOOD\x1b[0m  ")
+    } else {
+        line.push("\r\x1b[2K")
+    }
+    if done == 0u64 || elapsed_ms == 0u64 {
+        line.push("  Starting scan...")
+    } else {
+        line.push("  Scanning ")
+        line.push_u64(done)
+        line.push("/")
+        line.push_u64(total)
+        line.push(" · ")
+        line.push_u64(found)
+        line.push(" found · ETA ")
+        let eta_s = (total - done) * elapsed_ms / done / 1000u64
+        line.push_u64(eta_s)
+        line.push("s")
+    }
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Erase the progress line when the scan ends.
+pub fn progress_done(active: bool) needs { std.sys.Stdio } {
+    if active {
+        clear_progress()
+    }
+}
+
+/// Print one probe result as soon as it is known.
+pub fn notify_result(
+    result: sherlock.model.SiteResult,
+    options: NotifyOptions,
+) needs { std.sys.Stdio } {
+    if options.jsonl {
+        out_line(result_json(result))
+        return
+    }
+    let verbose = options.verbose
+    let print_all = options.print_all
+    let color_on = options.color_on
+    let explain_suffix: str = if options.explain && result.evidence.len() > 0u64 {
+        let suffix = "  | evidence: "
+        suffix.push(result.evidence)
+        suffix
+    } else {
+        ""
+    }
+    let time_suffix: str = ""
+    if verbose && result.query_time_ms is .Some(ms) {
+        time_suffix.push(" [")
+        time_suffix.push_u64(ms)
+        time_suffix.push("ms]")
+    }
+    match result.status {
+        .Claimed => {
+            let line = ""
+            if color_on {
+                line.push(BRIGHT)
+                line.push(WHITE)
+            }
+            line.push("[")
+            if color_on {
+                line.push(GREEN)
+            }
+            line.push("+")
+            if color_on {
+                line.push(WHITE)
+            }
+            line.push("]")
+            if color_on {
+                line.push(WHITE)
+            }
+            line.push(time_suffix)
+            if color_on {
+                line.push(GREEN)
+            }
+            line.push(" ")
+            line.push(result.site_name)
+            line.push(": ")
+            if color_on {
+                line.push(RESET)
+            }
+            line.push(result.url_user)
+            line.push(explain_suffix)
+            out_line(line)
+        },
+        .Available => {
+            if print_all {
+                let line = ""
+                if color_on {
+                    line.push(BRIGHT)
+                    line.push(WHITE)
+                }
+                line.push("[")
+                if color_on {
+                    line.push(RED)
+                }
+                line.push("-")
+                if color_on {
+                    line.push(WHITE)
+                }
+                line.push("]")
+                if color_on {
+                    line.push(WHITE)
+                }
+                line.push(time_suffix)
+                if color_on {
+                    line.push(GREEN)
+                }
+                line.push(" ")
+                line.push(result.site_name)
+                line.push(":")
+                if color_on {
+                    line.push(YELLOW)
+                }
+                line.push(" Not Found!")
+                if color_on {
+                    line.push(RESET)
+                }
+                line.push(explain_suffix)
+                out_line(line)
+            }
+        },
+        .Unknown => {
+            if print_all {
+                let line = ""
+                if color_on {
+                    line.push(BRIGHT)
+                    line.push(WHITE)
+                }
+                line.push("[")
+                if color_on {
+                    line.push(RED)
+                }
+                line.push("-")
+                if color_on {
+                    line.push(WHITE)
+                }
+                line.push("]")
+                if color_on {
+                    line.push(GREEN)
+                }
+                line.push(" ")
+                line.push(result.site_name)
+                line.push(":")
+                if color_on {
+                    line.push(RED)
+                }
+                line.push(" ")
+                line.push(result.context ?? "")
+                if color_on {
+                    line.push(YELLOW)
+                }
+                line.push(" ")
+                if color_on {
+                    line.push(RESET)
+                }
+                out_line(line)
+            }
+        },
+        .Waf => {
+            if print_all {
+                let line = ""
+                if color_on {
+                    line.push(BRIGHT)
+                    line.push(WHITE)
+                }
+                line.push("[")
+                if color_on {
+                    line.push(RED)
+                }
+                line.push("-")
+                if color_on {
+                    line.push(WHITE)
+                }
+                line.push("]")
+                if color_on {
+                    line.push(GREEN)
+                }
+                line.push(" ")
+                line.push(result.site_name)
+                line.push(":")
+                if color_on {
+                    line.push(RED)
+                }
+                line.push(" Blocked by bot detection")
+                if color_on {
+                    line.push(YELLOW)
+                }
+                line.push(" (proxy may help)")
+                if color_on {
+                    line.push(RESET)
+                }
+                line.push(explain_suffix)
+                out_line(line)
+            }
+        },
+        .Illegal => {
+            if print_all {
+                let line = ""
+                if color_on {
+                    line.push(BRIGHT)
+                    line.push(WHITE)
+                }
+                line.push("[")
+                if color_on {
+                    line.push(RED)
+                }
+                line.push("-")
+                if color_on {
+                    line.push(WHITE)
+                }
+                line.push("]")
+                if color_on {
+                    line.push(GREEN)
+                }
+                line.push(" ")
+                line.push(result.site_name)
+                line.push(":")
+                if color_on {
+                    line.push(YELLOW)
+                }
+                line.push(" Illegal Username Format For This Site!")
+                if color_on {
+                    line.push(RESET)
+                }
+                out_line(line)
+            }
+        },
+    }
+}
+
+/// Compact Sherlock Blood brand line shown at the start of an interactive scan.
+pub fn print_banner(color_on: bool) needs { std.sys.Stdio } {
+    let line = ""
+    if color_on {
+        line.push("🕵️ \x1b[1mSherlock\x1b[0m 🩸 \x1b[1;31mBlood\x1b[0m")
+    } else {
+        line.push("🕵️ Sherlock 🩸 Blood")
+    }
+    out_line(line)
+    out_line("")
+}

@@ -1,0 +1,965 @@
+/// Concurrent HTTP probing for Sherlock site manifests with live streaming results.
+namespace sherlock.probe
+
+pub const DEFAULT_USER_AGENT: str =
+    "Mozilla/5.0 (X11; Linux x86_64; rv:129.0) Gecko/20100101 Firefox/129.0"
+
+/// Transport backend selection. `Curl` uses the system curl binary (also automatic with a proxy);
+/// `Auto` tries native Blood HTTP first and falls back to curl on failure.
+@derive(Copy)
+pub enum TransportMode {
+    Native,
+    Curl,
+    Auto,
+}
+
+/// Per-run probing configuration.
+@derive(Copy)
+pub struct ProbeOptions {
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default(),
+    pub dump_response: bool = false,
+    pub max_in_flight: u64 = 20u64,
+    pub retries: u64 = 0u64,
+    pub retry_backoff_ms: u64 = 250u64,
+    pub rate_limit_ms: u64 = 0u64,
+    pub transport: TransportMode = .Native,
+    pub notify: sherlock.output.NotifyOptions = sherlock.output.NotifyOptions {},
+}
+
+/// One queued site probe.
+pub struct WorkItem {
+    pub index: u64,
+    pub site: sherlock.model.Site,
+    pub username: str,
+    pub options: ProbeOptions,
+    pub proxy: Option<str>,
+}
+
+/// Completion event sent from a worker to the live printer.
+pub struct ProbeEvent {
+    pub site_index: u64,
+    pub result: sherlock.model.SiteResult,
+}
+
+/// Normalized response used by the probe state machine.
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub method: http.Method,
+    pub url: str,
+}
+
+/// Exchange failure with user-facing context and retry classification.
+pub struct ExchangeFailure {
+    pub context: str,
+    pub retryable: bool,
+}
+
+/// Per-origin rate limit gate.
+pub struct HostGate {
+    pub host: str,
+    pub next_ns: u64,
+}
+
+/// Only a bare `status_code` detection uses HEAD by default.
+priv fn is_status_code_only(types: sherlock.model.ErrorTypes) -> bool {
+    types.status_code && !types.message && !types.response_url
+}
+
+/// Initial request method and whether a 405/501 HEAD response may retry as GET.
+priv fn initial_method(site: sherlock.model.Site) -> (http.Method, bool) {
+    match site.request_method {
+        .Get => (http.Method.Get, false),
+        .Head => (http.Method.Head, false),
+        .Post => (http.Method.Post, false),
+        .Put => (http.Method.Put, false),
+        .Default => if is_status_code_only(site.error_types) {
+            (http.Method.Head, true)
+        } else {
+            (http.Method.Get, false)
+        },
+    }
+}
+
+/// Add all manifest headers, replacing duplicates case-insensitively.
+priv fn add_site_headers(
+    move req: http.ClientRequest,
+    headers: Vec<(str, str)>,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    for (name, value) in headers {
+        req = req.with_header(name, value)?
+    }
+    req
+}
+
+/// Add payload/body to a request when requested by the site manifest.
+priv fn add_payload(
+    move req: http.ClientRequest,
+    site: sherlock.model.Site,
+    username: str,
+    include_payload: bool,
+) -> http.ClientRequest {
+    if include_payload && site.payload_json is .Some(template) {
+        let quoted = std.json.encode(username)
+        let escaped = quoted[1u64..quoted.len() - 1u64]
+        let body = sherlock.sites.interpolate(template, escaped)
+        req.with_json_body(body)
+    } else {
+        req
+    }
+}
+
+/// Build one HTTP request for a site probe.
+priv fn build_request(
+    site: sherlock.model.Site,
+    username: str,
+    method: http.Method,
+    include_payload: bool,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = sherlock.sites.probe_url(site, username)
+    let req = http.ClientRequest.new(method, url).with_timeout(timeout)
+    let req = req.with_header("User-Agent", DEFAULT_USER_AGENT)?
+    let req = add_site_headers(move req, site.headers)?
+    add_payload(move req, site, username, include_payload)
+}
+
+/// Upstream error-context string for a failed exchange.
+priv fn client_error_context(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => "Timeout Error",
+            http.RequestError.InvalidUrl { .. } => "Invalid URL",
+            http.RequestError.Connect { .. }
+                | http.RequestError.Dns { .. }
+                | http.RequestError.Transport { .. }
+                | http.RequestError.Tls { .. } => "Error Connecting",
+            http.RequestError.TooManyRedirects { .. } => "Unknown Error",
+            http.RequestError.InvalidHeader { .. }
+                | http.RequestError.BodyRead { .. }
+                | http.RequestError.Insecure
+                | http.RequestError.Downgrade { .. }
+                | http.RequestError.BadRedirect { .. }
+                | http.RequestError.Cancelled => "Unknown Error",
+        },
+        http.ClientError.Response { .. } => "Unknown Error",
+    }
+}
+
+/// Whether an error is worth retrying.
+priv fn client_error_retryable(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. }
+                | http.RequestError.Connect { .. }
+                | http.RequestError.Dns { .. }
+                | http.RequestError.Transport { .. }
+                | http.RequestError.BodyRead { .. } => true,
+            _ => false,
+        },
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+/// Decode gzip/deflate/brotli bodies returned by native transport.
+priv fn decode_content(headers: Vec<(str, str)>, move body: Vec<u8>) -> Vec<u8> {
+    let encoding = match sherlock.transport.header_value(headers, "Content-Encoding") {
+        .Some(value) => std.text.lower(value.trim()),
+        .None => return body,
+    }
+    if encoding.contains("gzip") {
+        return try {
+            std.compress.gzip.decompress(body, 8_388_608u64)?
+        } catch {
+            err => {
+                let _ = err
+                body
+            },
+        }
+    }
+    if encoding.contains("br") {
+        return try {
+            brotli.decompress(body, 8_388_608u64)?
+        } catch {
+            err => {
+                let _ = err
+                body
+            },
+        }
+    }
+    if encoding.contains("deflate") {
+        let inflated: Option<Vec<u8>> = try {
+            Option.Some(std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options.default())?)
+        } catch {
+            err => {
+                let _ = err
+                Option.None
+            },
+        }
+        if inflated is .Some(data) {
+            return data
+        }
+        return try {
+            std.compress.deflate.inflate_raw(body, 8_388_608u64)?
+        } catch {
+            err => {
+                let _ = err
+                body
+            },
+        }
+    }
+    body
+}
+
+/// Exchange through the native Blood HTTP client.
+priv fn native_exchange(req: http.ClientRequest) -> Result<Reply, ExchangeFailure> needs { http.Client } {
+    let result: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(req)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move result {
+        .Err(err) => {
+            let retryable = client_error_retryable(err)
+            let context = client_error_context(err)
+            Result.Err(ExchangeFailure { context, retryable })
+        },
+        .Ok(resp) => {
+            let status = resp.status
+            let method = resp.method
+            let url = resp.url.clone()
+            let http.ClientResponse { headers, body, .. } = move resp
+            let pairs: Vec<(str, str)> = []
+            let entries = headers.entries()
+            for entry in entries {
+                pairs.push((entry.name.clone(), std.text.from_utf8_lossy(entry.value)))
+            }
+            let decoded = decode_content(pairs, move body)
+            Result.Ok(Reply { status, headers: pairs, body: decoded, method, url })
+        },
+    }
+}
+
+/// Convert a curl reply into the normalized response type.
+priv fn curl_exchange(
+    req: http.ClientRequest,
+    timeout_ms: u64,
+    proxy: Option<str>,
+) -> Result<Reply, ExchangeFailure> needs { std.sys.Process } {
+    let method = req.method
+    let url = req.url.clone()
+    let res: Result<sherlock.transport.CurlReply, sherlock.transport.CurlError> = try {
+        Result.Ok(sherlock.transport.curl_execute(req, timeout_ms, proxy)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move res {
+        .Err(err) => {
+            let lower = std.text.lower(err.detail)
+            let timed_out = lower.contains("timed out") || lower.contains("timeout")
+            let context: str = if timed_out { "Timeout Error" } else { "Error Connecting" }
+            Result.Err(ExchangeFailure { context, retryable: true })
+        },
+        .Ok(reply) => Result.Ok(Reply {
+            status: reply.status,
+            headers: reply.headers,
+            body: reply.body,
+            method,
+            url,
+        }),
+    }
+}
+
+/// Exchange a request using the selected transport with optional auto-fallback.
+priv fn exchange_request(
+    req: http.ClientRequest,
+    options: ProbeOptions,
+    proxy: Option<str>,
+) -> Result<Reply, ExchangeFailure> needs { http.Client, std.sys.Process } {
+    let timeout_ms: u64 = if options.timeout.total_ms > 0u64 {
+        options.timeout.total_ms
+    } else {
+        options.timeout.headers_ms
+    }
+    let use_curl: bool = proxy is .Some(_) || options.transport is .Curl
+    if use_curl {
+        return curl_exchange(req, timeout_ms, proxy)
+    }
+    let native = native_exchange(req)
+    if options.transport is .Auto {
+        match native {
+            .Ok(reply) => return Result.Ok(reply),
+            .Err(_) => return curl_exchange(req, timeout_ms, proxy),
+        }
+    }
+    native
+}
+
+/// Whether a status code is transient and worth retrying.
+priv fn retryable_status(status: u16) -> bool {
+    status == 408u16
+        || status == 425u16
+        || status == 429u16
+        || status == 500u16
+        || status == 502u16
+        || status == 503u16
+        || status == 504u16
+}
+
+/// Compute retry delay honoring `Retry-After` seconds.
+priv fn retry_wait_ms(reply: Reply, base_ms: u64, attempt: u64) -> u64 {
+    let backoff: u64 = base_ms * (attempt + 1u64)
+    let header_wait: u64 = match sherlock.transport.header_value(reply.headers, "Retry-After") {
+        .Some(value) => {
+            let seconds = try {
+                std.num.parse_u64(value.trim())?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            seconds * 1000u64
+        },
+        .None => 0u64,
+    }
+    let chosen: u64 = if header_wait > backoff { header_wait } else { backoff }
+    if chosen > 60_000u64 { 60_000u64 } else { chosen }
+}
+
+/// Sleep between retries.
+priv fn retry_pause(ms: u64) needs { std.sys.Clock } {
+    if ms > 0u64 {
+        std.time.sleep(std.time.millis(ms.to_i64()))
+    }
+}
+
+/// Apply per-origin spacing before issuing a request.
+priv fn throttle_host(
+    limiter: std.sync.Shared<std.sync.Mutex<Vec<HostGate>>>,
+    url: str,
+    interval_ms: u64,
+) needs { std.sys.Clock } {
+    if interval_ms == 0u64 {
+        return
+    }
+    let parsed: Option<std.url.Url> = try {
+        Option.Some(std.url.parse(url)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some(uri) = parsed else { return }
+    let host = uri.origin()
+    let interval_ns: u64 = interval_ms * 1_000_000u64
+    let now: u64 = std.sys.Clock.now()
+    let wait_ns: u64 = std.sync.Shared.with_mutex<Vec<HostGate>, u64>(
+        limiter,
+        |mut gates: Vec<HostGate>| -> u64 {
+            let found: Option<u64> = Option.None
+            for i in 0..gates.len() {
+                if gates[i].host == host {
+                    found = Option.Some(i)
+                    break
+                }
+            }
+            let idx: u64 = match found {
+                .Some(i) => i,
+                .None => {
+                    gates.push(HostGate { host: host.clone(), next_ns: 0u64 })
+                    gates.len() - 1u64
+                },
+            }
+            let next = gates[idx].next_ns
+            let wait: u64 = if next > now { next - now } else { 0u64 }
+            let base: u64 = if next > now { next } else { now }
+            gates[idx].next_ns = base + interval_ns
+            wait
+        },
+    )
+    if wait_ns > 0u64 {
+        std.time.sleep(std.time.nanos(wait_ns))
+    }
+}
+
+/// Comma-joined detection method names for `--dump-response`.
+priv fn types_label(types: sherlock.model.ErrorTypes) -> str {
+    let out: str = ""
+    if types.message {
+        out.push("message")
+    }
+    if types.status_code {
+        if out.len() > 0u64 {
+            out.push("+")
+        }
+        out.push("status_code")
+    }
+    if types.response_url {
+        if out.len() > 0u64 {
+            out.push("+")
+        }
+        out.push("response_url")
+    }
+    out
+}
+
+/// Append one key/value line to the dump builder.
+priv fn dump_line(mut out: str, label: str, value: str) {
+    out.push(label)
+    out.push(value)
+    out.push("\n")
+}
+
+/// Emit the upstream-style response dump to stdout (best effort).
+priv fn dump_exchange(
+    site: sherlock.model.Site,
+    username: str,
+    url_user: str,
+    status: sherlock.model.QueryStatus,
+    status_code: Option<u16>,
+    body: Option<str>,
+) -> bool needs { std.sys.Stdio } {
+    let out: str = std.text.with_capacity(256u64)
+    out.push("+++++++++++++++++++++\n")
+    dump_line(mut out, "TARGET NAME   : ", site.name)
+    dump_line(mut out, "USERNAME      : ", username)
+    dump_line(mut out, "TARGET URL    : ", url_user)
+    dump_line(mut out, "TEST METHOD   : ", types_label(site.error_types))
+    if site.error_codes.len() > 0u64 {
+        let codes: str = ""
+        for code in site.error_codes {
+            if codes.len() > 0u64 {
+                codes.push(",")
+            }
+            codes.push_u64(code)
+        }
+        dump_line(mut out, "STATUS CODES  : ", codes)
+    }
+    out.push("Results...\n")
+    if status_code is .Some(code) {
+        let code_text: str = ""
+        code_text.push_u64(code.to_u64())
+        dump_line(mut out, "RESPONSE CODE : ", code_text)
+    }
+    if site.error_msgs.len() > 0u64 {
+        dump_line(mut out, "ERROR TEXT    : ", std.text.join(site.error_msgs, ", "))
+    }
+    out.push(">>>>> BEGIN RESPONSE TEXT\n")
+    if body is .Some(text) {
+        out.push(text)
+        if !text.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    out.push("<<<<< END RESPONSE TEXT\n")
+    dump_line(mut out, "VERDICT       : ", status.label())
+    out.push("+++++++++++++++++++++\n")
+    try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Build a result with standard identity fields.
+priv fn make_result(
+    site: sherlock.model.Site,
+    username: str,
+    status: sherlock.model.QueryStatus,
+    url_user: str,
+) -> sherlock.model.SiteResult {
+    sherlock.model.SiteResult {
+        username: username.clone(),
+        site_name: site.name.clone(),
+        url_main: site.url_main.clone(),
+        url_user: url_user.clone(),
+        status,
+        http_status: .None,
+        query_time_ms: .None,
+        context: .None,
+        evidence: "",
+    }
+}
+
+/// Sanitized first ~200 chars of response body for evidence/report output.
+priv fn evidence_snippet(body: str) -> str {
+    let out: str = std.text.with_capacity(200u64)
+    let count: u64 = 0u64
+    let chars = body.chars()
+    for c in chars {
+        if count >= 180u64 {
+            break
+        }
+        if c == 10u32 || c == 13u32 || c == 9u32 {
+            out.push(" ")
+        } else if c >= 32u32 {
+            out.push_scalar(c)
+        }
+        count += 1u64
+    }
+    out.trim().clone()
+}
+
+/// Build an `Unknown` result for a transport/setup error.
+priv fn finish_error_result(
+    site: sherlock.model.Site,
+    username: str,
+    context: str,
+    options: ProbeOptions,
+) -> sherlock.model.SiteResult needs { std.sys.Stdio } {
+    let url_user = sherlock.sites.profile_url(site, username)
+    let res = make_result(site, username, .Unknown, url_user)
+    res.context = .Some(context.clone())
+    if options.dump_response {
+        let _ = dump_exchange(site, username, url_user, .Unknown, .None, .None)
+    }
+    res
+}
+
+/// Probe one site, following redirects, retrying transient failures and applying throttling.
+priv fn probe_one(
+    site: sherlock.model.Site,
+    username: str,
+    options: ProbeOptions,
+    proxy: Option<str>,
+    limiter: std.sync.Shared<std.sync.Mutex<Vec<HostGate>>>,
+) -> sherlock.model.SiteResult needs {
+    http.Client,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let timer = std.time.Timer.start()
+    let (initial, fallback_ok) = initial_method(site)
+    let method: http.Method = initial
+    let include_payload: bool = true
+    let head_fallback_allowed: bool = fallback_ok
+    let retried_get: bool = false
+    let hops: u32 = 0u32
+    let current_url: Option<str> = Option.None
+
+    loop {
+        let req_opt: Option<http.ClientRequest> = try {
+            match current_url {
+                .Some(target) => Option.Some(build_followup(
+                    site,
+                    username,
+                    method,
+                    target,
+                    include_payload,
+                    options.timeout,
+                )?),
+                .None => Option.Some(build_request(
+                    site,
+                    username,
+                    method,
+                    include_payload,
+                    options.timeout,
+                )?),
+            }
+        } catch {
+            err => {
+                let _ = err
+                Option.None
+            },
+        }
+        let .Some(req) = move req_opt else {
+            return finish_error_result(site, username, "Invalid Header", options)
+        }
+
+        let attempt: u64 = 0u64
+        let reply: Reply = loop {
+            throttle_host(limiter, req.url, options.rate_limit_ms)
+            let exchange = exchange_request(req, options, proxy)
+            match move exchange {
+                .Ok(value) => {
+                    if retryable_status(value.status) && attempt < options.retries {
+                        let wait = retry_wait_ms(value, options.retry_backoff_ms, attempt)
+                        retry_pause(wait)
+                        attempt += 1u64
+                        continue
+                    }
+                    break value
+                },
+                .Err(err) => {
+                    if err.retryable && attempt < options.retries {
+                        let wait = options.retry_backoff_ms * (attempt + 1u64)
+                        retry_pause(if wait > 60_000u64 { 60_000u64 } else { wait })
+                        attempt += 1u64
+                        continue
+                    }
+                    return finish_error_result(site, username, err.context, options)
+                },
+            }
+        }
+
+        let location: Option<str> = sherlock.transport.header_value(reply.headers, "Location")
+        let should_follow: bool = is_redirect(reply.status)
+            && !site.error_types.response_url
+            && location is .Some(_)
+        if should_follow {
+            if hops >= 10u32 {
+                return finish_error_result(site, username, "Unknown Error", options)
+            }
+            let loc: str = location ?? ""
+            let resolved: Option<str> = try {
+                Option.Some(std.url.resolve(reply.url, loc)?.href())
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            if resolved is .Some(target) {
+                if reply.status == 303u16 && reply.method != .Head {
+                    method = .Get
+                    include_payload = false
+                } else if (reply.status == 301u16 || reply.status == 302u16)
+                    && reply.method == .Post
+                {
+                    method = .Get
+                    include_payload = false
+                } else {
+                    method = reply.method
+                }
+                current_url = Option.Some(target)
+                hops += 1u32
+                continue
+            }
+        }
+
+        if (reply.status == 405u16 || reply.status == 501u16)
+            && head_fallback_allowed
+            && !retried_get
+        {
+            method = .Get
+            head_fallback_allowed = false
+            retried_get = true
+            hops = 0u32
+            current_url = Option.None
+            continue
+        }
+
+        let body_text = std.text.from_utf8_lossy(reply.body)
+        let cf_mitigated = match sherlock.transport.header_value(reply.headers, "cf-mitigated") {
+            .Some(value) => std.text.lower(value) == "challenge",
+            .None => false,
+        }
+        let verdict = sherlock.check.classify_response(
+            site.error_types,
+            site.error_msgs,
+            site.error_codes,
+            reply.status,
+            body_text,
+            cf_mitigated,
+        )
+        let url_user = sherlock.sites.profile_url(site, username)
+        let res = make_result(site, username, verdict, url_user)
+        res.http_status = .Some(reply.status)
+        res.query_time_ms = .Some(timer.elapsed_ms())
+        res.evidence = evidence_snippet(body_text)
+        if options.dump_response {
+            let _ = dump_exchange(
+                site,
+                username,
+                url_user,
+                verdict,
+                .Some(reply.status),
+                .Some(body_text),
+            )
+        }
+        return res
+    }
+}
+
+/// Release any unconsumed event sinks, keeping the channel's linear handles balanced.
+priv fn release_sinks(move sinks: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Sink<ProbeEvent>>>>) {
+    std.sync.Shared.release_mutex_with<Vec<std.sync.Sink<ProbeEvent>>>(
+        move sinks,
+        |move list: Vec<std.sync.Sink<ProbeEvent>>| {
+            std.Vec.drain_with<std.sync.Sink<ProbeEvent>>(
+                move list,
+                |move sink: std.sync.Sink<ProbeEvent>| {
+                    std.sync.Sink.release(move sink)
+                },
+            )
+        },
+    )
+}
+
+/// Worker loop: take a site from the shared queue, probe it, stream the event.
+priv fn worker_loop(
+    move jobs: std.sync.Shared<std.sync.Mutex<Vec<WorkItem>>>,
+    move sinks: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Sink<ProbeEvent>>>>,
+    limiter: std.sync.Shared<std.sync.Mutex<Vec<HostGate>>>,
+) needs { http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let sink_opt: Option<std.sync.Sink<ProbeEvent>> = std.sync.Shared.with_mutex<
+        Vec<std.sync.Sink<ProbeEvent>>,
+        Option<std.sync.Sink<ProbeEvent>>,
+    >(
+        sinks,
+        |mut list: Vec<std.sync.Sink<ProbeEvent>>| -> Option<std.sync.Sink<ProbeEvent>> {
+            list.try_pop()
+        },
+    )
+    let .Some(sink) = move sink_opt else {
+        std.sync.Shared.release_mutex(move jobs)
+        release_sinks(move sinks)
+        return
+    }
+    loop {
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let job_opt: Option<WorkItem> = std.sync.Shared.with_mutex<
+            Vec<WorkItem>,
+            Option<WorkItem>,
+        >(
+            jobs,
+            |mut list: Vec<WorkItem>| -> Option<WorkItem> { list.try_pop() },
+        )
+        let .Some(job) = move job_opt else { break }
+        let result = probe_one(job.site, job.username, job.options, job.proxy, limiter)
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let event = ProbeEvent { site_index: job.index, result: move result }
+        let _ = sink.try_send(move event)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release_mutex(move jobs)
+    release_sinks(move sinks)
+}
+
+/// Probe every selected site for `username`, streaming each completion to stdout
+/// as soon as it arrives and returning the full result list in input order.
+pub fn probe_sites(
+    username: str,
+    sites: Vec<sherlock.model.Site>,
+    options: ProbeOptions,
+    proxy: Option<str>,
+) -> Vec<sherlock.model.SiteResult> needs {
+    http.Client,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Signals,
+    std.tasks.Tasks,
+} {
+    let results: Map<u64, sherlock.model.SiteResult> = Map.new()
+    let work_list: Vec<WorkItem> = []
+    for i in 0..sites.len() {
+        if sites.get_view(i) is .Some(site) {
+            if !sherlock.sites.site_allows_username(site, username) {
+                let res = make_result(site, username, .Illegal, "")
+                if options.notify.enabled {
+                    sherlock.output.notify_result(res, options.notify)
+                }
+                if options.dump_response {
+                    let url_user = sherlock.sites.profile_url(site, username)
+                    let _ = dump_exchange(site, username, url_user, .Illegal, .None, .None)
+                }
+                results.insert(i, move res)
+            } else {
+                let proxy_copy: Option<str> = match proxy {
+                    .Some(url) => Option.Some(url.clone()),
+                    .None => Option.None,
+                }
+                work_list.push(WorkItem {
+                    index: i,
+                    site: site.to_owned(),
+                    username: username.clone(),
+                    options,
+                    proxy: proxy_copy,
+                })
+            }
+        }
+    }
+
+    if work_list.len() == 0u64 {
+        return collect_ordered(sites.len(), mut results)
+    }
+    let total: u64 = work_list.len()
+
+    let max_in_flight: u64 = if options.max_in_flight == 0u64 {
+        1u64
+    } else {
+        options.max_in_flight
+    }
+    let worker_count: u64 = if work_list.len() < max_in_flight {
+        work_list.len()
+    } else {
+        max_in_flight
+    }
+
+    let jobs_shared: std.sync.Shared<std.sync.Mutex<Vec<WorkItem>>> =
+        std.sync.Shared.new_mutex<Vec<WorkItem>>(work_list)
+    let events: std.sync.Channel<ProbeEvent> = std.sync.Channel.new<ProbeEvent>(0u64)
+    let sinks_list: Vec<std.sync.Sink<ProbeEvent>> = []
+    for _ in 0..worker_count {
+        sinks_list.push(events.sink())
+    }
+    let sinks_shared: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Sink<ProbeEvent>>>> =
+        std.sync.Shared.new_mutex<Vec<std.sync.Sink<ProbeEvent>>>(sinks_list)
+    let gates: Vec<HostGate> = []
+    let limiter: std.sync.Shared<std.sync.Mutex<Vec<HostGate>>> =
+        std.sync.Shared.new_mutex<Vec<HostGate>>(gates)
+
+    let watcher_opt: Option<std.sys.SignalWatcher> = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let started = std.time.Timer.start()
+    let done: u64 = 0u64
+    let found: u64 = 0u64
+    let interrupted: bool = false
+    let last_heartbeat_ms: u64 = 0u64
+
+    scope {
+        let token = std.tasks.scope_token()
+        let tasks_vec: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..worker_count {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let jobs = std.sync.Shared.share<std.sync.Mutex<Vec<WorkItem>>>(jobs_shared)
+                let sinks = std.sync.Shared.share<std.sync.Mutex<Vec<std.sync.Sink<ProbeEvent>>>>(
+                    sinks_shared,
+                )
+                let lim = std.sync.Shared.share<std.sync.Mutex<Vec<HostGate>>>(limiter)
+                worker_loop(move jobs, move sinks, lim)
+                std.sync.Shared.release_mutex(move lim)
+            }
+            tasks_vec.push_linear(move t)
+        }
+
+        loop {
+            if watcher_opt is .Some(w) {
+                let sig_opt: Option<std.sys.Signal> = try {
+                    std.sys.Signals.try_recv(w)?
+                } catch {
+                    std.sys.IoError { .. } => Option.None,
+                }
+                if sig_opt is .Some(sig) && (sig is .Int || sig is .Term) {
+                    interrupted = true
+                    token.cancel()
+                    std.sys.Stdio.eprintln("[!] Interrupted - saving partial results...")
+                    break
+                }
+            }
+            let polled = events.try_recv()
+            match polled {
+                .Ok(event) => {
+                    done += 1u64
+                    if event.result.status is .Claimed {
+                        found += 1u64
+                    }
+                    if options.notify.progress || options.notify.dashboard {
+                        sherlock.output.clear_progress()
+                    }
+                    if options.notify.enabled {
+                        sherlock.output.notify_result(event.result, options.notify)
+                    }
+                    if options.notify.progress || options.notify.dashboard {
+                        sherlock.output.notify_progress(
+                            done,
+                            total,
+                            found,
+                            started.elapsed_ms(),
+                            options.notify.dashboard,
+                        )
+                    }
+                    results.insert(event.site_index, move event.result)
+                },
+                .Err(err) => match err {
+                    .Empty => {
+                        let _ = try {
+                            std.tasks.sleep(std.time.millis(2))?
+                            true
+                        } catch {
+                            std.tasks.Cancelled => false,
+                        }
+                        if options.notify.progress || options.notify.dashboard {
+                            let elapsed = started.elapsed_ms()
+                            if elapsed >= last_heartbeat_ms + 250u64 {
+                                last_heartbeat_ms = elapsed
+                                sherlock.output.notify_progress(
+                                    done,
+                                    total,
+                                    found,
+                                    elapsed,
+                                    options.notify.dashboard,
+                                )
+                            }
+                        }
+                        continue
+                    },
+                    .Closed => break,
+                },
+            }
+        }
+
+        for t in move tasks_vec {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+
+    match move watcher_opt {
+        .Some(w) => {
+            let _ = try {
+                std.sys.Signals.close(move w)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+        .None => (),
+    }
+    if interrupted {
+        let line = "[!] Stopped early; ${results.len()} completed result(s) available for reports."
+        std.sys.Stdio.eprintln(line)
+    }
+
+    if options.notify.progress || options.notify.dashboard {
+        sherlock.output.progress_done(true)
+    }
+    std.sync.Shared.release_mutex(move jobs_shared)
+    release_sinks(move sinks_shared)
+    std.sync.Shared.release_mutex(move limiter)
+    std.sync.Channel.release(move events)
+    collect_ordered(sites.len(), mut results)
+}
+
+/// Reorder completion results by original site index for report writers.
+priv fn collect_ordered(
+    count: u64,
+    mut results: Map<u64, sherlock.model.SiteResult>,
+) -> Vec<sherlock.model.SiteResult> {
+    let ordered: Vec<sherlock.model.SiteResult> = []
+    for i in 0..count {
+        if results.remove(i) is .Some(res) {
+            ordered.push(move res)
+        }
+    }
+    ordered
+}
+
+/// Build a follow-up request to an absolute redirect target.
+priv fn build_followup(
+    site: sherlock.model.Site,
+    username: str,
+    method: http.Method,
+    target_url: str,
+    include_payload: bool,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, target_url).with_timeout(timeout)
+    let req = req.with_header("User-Agent", DEFAULT_USER_AGENT)?
+    let req = add_site_headers(move req, site.headers)?
+    add_payload(move req, site, username, include_payload)
+}
+
+/// HTTP redirect statuses followed by Sherlock.
+priv fn is_redirect(status: u16) -> bool {
+    status == 301u16
+        || status == 302u16
+        || status == 303u16
+        || status == 307u16
+        || status == 308u16
+}

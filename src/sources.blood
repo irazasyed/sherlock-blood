@@ -1,0 +1,539 @@
+/// Manifest sources, exclusions, NSFW filtering and site selection.
+namespace sherlock.sources
+
+/// Blood port release version (matches package.blood).
+pub const VERSION: str = "0.1.0"
+/// Upstream Sherlock snapshot version used for compatibility and manifest data.
+pub const UPSTREAM_VERSION: str = "0.16.2"
+pub const SHORT_NAME: str = "Sherlock"
+pub const LONG_NAME: str = "Sherlock: Find Usernames Across Social Networks"
+pub const REPO_OWNER: str = "irazasyed"
+pub const REPO_NAME: str = "sherlock-blood"
+pub const REPO_URL: str = "https://github.com/irazasyed/sherlock-blood"
+pub const RAW_REPO_URL: str = "https://raw.githubusercontent.com/irazasyed/sherlock-blood/"
+pub const MANIFEST_URL: str = "https://data.sherlockproject.xyz"
+pub const EXCLUSIONS_URL: str =
+    "https://raw.githubusercontent.com/sherlock-project/sherlock/refs/heads/exclusions/false_positive_exclusions.txt"
+pub const LATEST_RELEASE_URL: str =
+    "https://api.github.com/repos/irazasyed/sherlock-blood/releases/latest"
+pub const PULLS_API_URL: str =
+    "https://api.github.com/repos/irazasyed/sherlock-blood/pulls/"
+
+const MAX_DOCUMENT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// User-facing manifest/source error.
+pub struct SourceError {
+    pub detail: str,
+}
+
+/// Fetched HTTP document with its status.
+pub struct FetchResult {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Case-insensitive site-name equality.
+pub fn site_names_equal(a: str, b: str) -> bool {
+    std.text.lower(a) == std.text.lower(b)
+}
+
+/// Whether `name` matches any entry in `site_list` case-insensitively.
+pub fn matches_site_list(name: str, site_list: Vec<str>) -> bool {
+    for wanted in site_list {
+        if site_names_equal(name, wanted) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `status` is an HTTP redirect status followed for GET requests.
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16
+        || status == 302u16
+        || status == 303u16
+        || status == 307u16
+        || status == 308u16
+}
+
+/// Fetch a UTF-8 document with per-phase timeouts (all capped at `timeout_ms`).
+///
+/// Follows up to 10 HTTP redirects so upstream's `data.sherlockproject.xyz`
+/// (301 to GitHub raw) and similarly redirected endpoints work transparently.
+pub fn fetch_text(
+    url: str,
+    timeout_ms: u64,
+) -> FetchResult needs { http.Client } fails { SourceError } {
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    loop (current: str = url.clone(), hops: u32 = 0u32) {
+        let req = try {
+            http.ClientRequest.get(current)
+                .with_timeout(timeout)
+                .with_header("User-Agent", "sherlock-blood/0.1.0")?
+        } catch {
+            err => {
+                let _ = err
+                fail SourceError { detail: "could not build HTTP request for '$url'" }
+            },
+        }
+        let resp: http.ClientResponse = try {
+            http.Client.execute(req)?
+        } catch {
+            err => fail SourceError { detail: http.ClientError.describe(err) },
+        }
+        if is_redirect_status(resp.status) {
+            if hops >= 10u32 {
+                fail SourceError { detail: "too many redirects while fetching '$url'" }
+            }
+            if resp.header("Location") is .Some(location) {
+                let resolved: Option<str> = try {
+                    Option.Some(std.url.resolve(current, location)?.href())
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if resolved is .Some(next) {
+                    continue(next, hops + 1u32)
+                }
+            }
+        }
+        break FetchResult { status: resp.status, body: std.text.from_utf8_lossy(resp.body) }
+    }
+}
+
+/// Decode a manifest JSON payload, mapping parse failures to `SourceError`.
+pub fn parse_manifest_source(text: str) -> sherlock.model.Manifest fails { SourceError } {
+    try {
+        sherlock.sites.parse_manifest(text)?
+    } catch {
+        err => fail SourceError { detail: err.detail },
+    }
+}
+
+/// Parse the embedded bundled manifest.
+pub fn load_bundled() -> sherlock.model.Manifest fails { SourceError } {
+    parse_manifest_source(sherlock.manifest.BUNDLED_JSON)?
+}
+
+/// Whether a string contains only ASCII digits (mirrors `str.isnumeric` for PR numbers).
+pub fn is_digits(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Extract `head.sha` from a GitHub pull request API payload.
+pub fn extract_pr_sha(text: str) -> Option<str> {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let head = doc.root().get("head") ?? return .None
+    let sha = head.get("sha") ?? return .None
+    sha.as_str()
+}
+
+/// Extract `tag_name` and `html_url` from the latest-release API payload.
+pub fn extract_release(text: str) -> Option<(str, str)> {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let root = doc.root()
+    let tag = root.get("tag_name") ?? return .None
+    let url = root.get("html_url") ?? return .None
+    match (tag.as_str(), url.as_str()) {
+        (.Some(t), .Some(u)) => .Some((t, u)),
+        _ => .None,
+    }
+}
+
+/// Read a local manifest file or stdin via the filesystem service.
+priv fn read_manifest_file(path: str) -> str needs { std.sys.Fs } fails { SourceError } {
+    try {
+        let buf = std.sys.Fs.read_regular_bounded(path, MAX_DOCUMENT_BYTES)?
+        buf.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail SourceError {
+            detail: "Problem while attempting to access data file '$path': could not read file.",
+        },
+        std.Malformed { .. } => fail SourceError {
+            detail: "Problem parsing json contents at '$path': invalid UTF-8.",
+        },
+    }
+}
+
+/// Load raw manifest JSON text from a `--json` source (PR number, URL or path).
+priv fn load_json_argument(
+    spec: str,
+) -> str needs { http.Client, std.sys.Fs } fails { SourceError } {
+    if is_digits(spec) {
+        let api = std.text.with_capacity(PULLS_API_URL.len() + spec.len())
+        api.push(PULLS_API_URL)
+        api.push(spec)
+        let pr = fetch_text(api, 10_000u64)?
+        if pr.status == 404u16 {
+            fail SourceError { detail: "Pull request #$spec not found." }
+        }
+        if pr.status != 200u16 {
+            fail SourceError {
+                detail: "Could not load pull request #$spec: HTTP ${pr.status}",
+            }
+        }
+        let sha: str = match extract_pr_sha(pr.body) {
+            .Some(value) => value,
+            .None => fail SourceError {
+                detail: "Could not load pull request #$spec: response did not include a head SHA.",
+            },
+        }
+        let raw = std.text.with_capacity(RAW_REPO_URL.len() + sha.len() + 24u64)
+        raw.push(RAW_REPO_URL)
+        raw.push(sha)
+        raw.push("/resources/data.json")
+        let manifest_res = fetch_text(raw, 30_000u64)?
+        if manifest_res.status != 200u16 {
+            fail SourceError {
+                detail: "Could not fetch pull request manifest: HTTP ${manifest_res.status}",
+            }
+        }
+        return manifest_res.body
+    }
+    if spec.starts_with("http://") || spec.starts_with("https://") {
+        let res = fetch_text(spec, 30_000u64)?
+        if res.status != 200u16 {
+            let snippet = truncate_chars(res.body.trim(), 200u64)
+            fail SourceError {
+                detail: "Bad response while accessing data file URL '$spec': HTTP ${res.status}. Response body starts with: '$snippet'",
+            }
+        }
+        return res.body
+    }
+    read_manifest_file(spec)?
+}
+
+/// Truncate a string to at most `max_chars` Unicode scalars, for warnings.
+fn truncate_chars(text: str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let out = std.text.with_capacity(text.len())
+    let chars = text.chars()
+    let count: u64 = 0u64
+    for c in chars {
+        if count >= max_chars {
+            break
+        }
+        out.push_scalar(c)
+        count += 1u64
+    }
+    out
+}
+
+/// Remove excluded sites, keeping ones explicitly listed in `do_not_exclude`.
+priv fn apply_exclusions(
+    move manifest: sherlock.model.Manifest,
+    exclusion_text: str,
+    do_not_exclude: Vec<str>,
+) -> sherlock.model.Manifest {
+    let exclusions: Vec<str> = []
+    for line in exclusion_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0u64 {
+            exclusions.push(move trimmed)
+        }
+    }
+    let sherlock.model.Manifest { sites, issues } = move manifest
+    let kept: Vec<sherlock.model.Site> = []
+    for site in move sites {
+        let excluded: bool = matches_site_list(site.name, exclusions)
+        if !excluded || matches_site_list(site.name, do_not_exclude) {
+            kept.push(move site)
+        }
+    }
+    sherlock.model.Manifest { sites: kept, issues }
+}
+
+/// Load the manifest for the parsed CLI options, applying exclusions when required.
+pub fn load_manifest(
+    opts: sherlock.cli.CliOptions,
+) -> sherlock.model.Manifest needs { http.Client, std.sys.Fs, std.sys.Stdio } fails { SourceError } {
+    if opts.local {
+        return load_bundled()?
+    }
+
+    let manifest: sherlock.model.Manifest = if opts.json_file is .Some(spec) {
+        let text = load_json_argument(spec)?
+        parse_manifest_source(text)?
+    } else {
+        let cached_text: Option<str> = if opts.manifest_cache is .Some(cache_path) && !opts.refresh {
+            try {
+                let buf = std.sys.Fs.read_regular_bounded(cache_path, MAX_DOCUMENT_BYTES)?
+                Option.Some(buf.to_str()?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        if cached_text is .Some(text) {
+            parse_manifest_source(text)?
+        } else {
+            let remote: Option<FetchResult> = try {
+                .Some(fetch_text(MANIFEST_URL, 30_000u64)?)
+            } catch {
+                SourceError { detail } => {
+                    std.sys.Stdio.eprintln("Warning: $detail")
+                    Option.None
+                },
+            }
+            match remote {
+                .Some(res) => {
+                    if res.status == 200u16 {
+                        if opts.manifest_cache is .Some(cache_path) {
+                            let _ = try {
+                                std.sys.write_text(cache_path, res.body)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                        }
+                        parse_manifest_source(res.body)?
+                    } else {
+                        std.sys.Stdio.eprintln("Warning: Bad response while accessing data file URL '$MANIFEST_URL': HTTP ${res.status}")
+                        std.sys.Stdio.eprintln("Warning: Falling back to the site list bundled with this version of Sherlock.")
+                        load_bundled()?
+                    }
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("Warning: Falling back to the site list bundled with this version of Sherlock.")
+                    load_bundled()?
+                },
+            }
+        }
+    }
+
+    if opts.ignore_exclusions {
+        return manifest
+    }
+
+    let exclusions: Option<FetchResult> = try {
+        .Some(fetch_text(EXCLUSIONS_URL, 10_000u64)?)
+    } catch {
+        SourceError { detail } => {
+            let _ = detail
+            std.sys.Stdio.eprintln("Warning: Could not load exclusions, continuing without them.")
+            Option.None
+        },
+    }
+    if exclusions is .Some(res) {
+        if res.status == 200u16 {
+            return apply_exclusions(move manifest, res.body, opts.site_list)
+        }
+        std.sys.Stdio.eprintln("Warning: Could not load exclusions, continuing without them.")
+    }
+    manifest
+}
+
+/// Whether `name` contains any keyword in a small built-in list.
+priv fn contains_any(name: str, keywords: Vec<str>) -> bool {
+    for keyword in keywords {
+        if name.contains(keyword) {
+            return true
+        }
+    }
+    false
+}
+
+/// Built-in preset tags plus manifest-declared `tags`.
+pub fn site_matches_tag(site: sherlock.model.Site, tag: str) -> bool {
+    let wanted = std.text.lower(tag)
+    if wanted == "all" {
+        return true
+    }
+    for declared in site.tags {
+        if std.text.lower(declared) == wanted {
+            return true
+        }
+    }
+    if wanted == "adult" || wanted == "nsfw" {
+        return site.is_nsfw
+    }
+    let name = std.text.lower(site.name)
+    if wanted == "coding" || wanted == "dev" {
+        return contains_any(name, ["github", "gitlab", "bitbucket", "codeberg", "stackoverflow", "stack overflow", "leetcode", "hackerrank", "codecademy", "codewars", "replit", "sourceforge", "gitea", "keybase", "kaggle", "docker", "npm", "pypi", "hackerearth", "exercism"])
+    }
+    if wanted == "gaming" || wanted == "games" {
+        return contains_any(name, ["steam", "xbox", "playstation", "psn", "twitch", "roblox", "fortnite", "epic games", "riot", "minecraft", "nintendo", "destiny", "battlenet", "battle.net", "speedrun", "itch", "chess", "op.gg", "tracker.gg"])
+    }
+    if wanted == "music" {
+        return contains_any(name, ["soundcloud", "spotify", "last.fm", "lastfm", "bandcamp", "audiomack", "mixcloud", "genius", "songkick", "discogs", "beatport"])
+    }
+    if wanted == "video" || wanted == "streaming" {
+        return contains_any(name, ["youtube", "vimeo", "twitch", "tiktok", "dailymotion", "odysee", "rumble", "bitchute", "kick"])
+    }
+    if wanted == "social" {
+        return contains_any(name, ["facebook", "instagram", "twitter", "reddit", "tiktok", "linkedin", "threads", "mastodon", "bluesky", "telegram", "discord", "pinterest", "snapchat", "tumblr", "vk", "weibo", "x.com", "threads"])
+    }
+    if wanted == "forums" {
+        return contains_any(name, ["reddit", "discourse", "forum", "stack", "quora", "lemmy", "hubski", "v2ex"])
+    }
+    false
+}
+
+/// Whether tag filters allow this site.
+priv fn tag_filters_allow(site: sherlock.model.Site, opts: sherlock.cli.CliOptions) -> bool {
+    if opts.tags.len() > 0u64 {
+        let any: bool = for tag in opts.tags {
+            if site_matches_tag(site, tag) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any {
+            return false
+        }
+    }
+    for excluded in opts.exclude_tags {
+        if site_matches_tag(site, excluded) {
+            return false
+        }
+    }
+    true
+}
+
+/// Apply NSFW removal and `--site` selection, returning selected sites and missing names.
+pub fn filter_sites(
+    move manifest: sherlock.model.Manifest,
+    opts: sherlock.cli.CliOptions,
+) -> (Vec<sherlock.model.Site>, Vec<str>) {
+    let sherlock.model.Manifest { sites, issues } = move manifest
+    let _ = issues
+    let available: Vec<sherlock.model.Site> = []
+    for site in move sites {
+        if !opts.nsfw && site.is_nsfw && !matches_site_list(site.name, opts.site_list) {
+            continue
+        }
+        if !tag_filters_allow(site, opts) {
+            continue
+        }
+        available.push(move site)
+    }
+    if opts.site_list.len() == 0u64 {
+        return (available, [])
+    }
+    let matched: Vec<bool> = []
+    for _ in 0..opts.site_list.len() {
+        matched.push(false)
+    }
+    let selected: Vec<sherlock.model.Site> = []
+    for site in move available {
+        let wants: bool = false
+        for j in 0..opts.site_list.len() {
+            if site_names_equal(site.name, opts.site_list[j]) {
+                matched[j] = true
+                wants = true
+            }
+        }
+        if wants {
+            selected.push(move site)
+        }
+    }
+    let missing: Vec<str> = []
+    for j in 0..opts.site_list.len() {
+        if !matched[j] {
+            missing.push(opts.site_list[j].clone())
+        }
+    }
+    (selected, missing)
+}
+
+/// Close matches for a misspelled site name (up to 3, ordered by distance).
+pub fn suggest_sites(missing: str, available: Vec<str>) -> Vec<str> {
+    let best_names: Vec<str> = []
+    let best_dist: Vec<u64> = []
+    let target = std.text.lower(missing)
+    for candidate in available {
+        let lower = std.text.lower(candidate)
+        let max_len: u64 = if target.len() > lower.len() { target.len() } else { lower.len() }
+        let cap: u64 = if max_len / 5u64 > 1u64 { max_len / 5u64 } else { 1u64 }
+        if std.text.damerau_levenshtein(target, lower, cap) is .Some(distance) {
+            let insert_at: u64 = best_names.len()
+            for j in 0..best_names.len() {
+                if distance < best_dist[j] {
+                    insert_at = j
+                    break
+                }
+            }
+            if insert_at < 3u64 {
+                best_names.push(candidate.clone())
+                best_dist.push(distance)
+                let k: u64 = best_names.len() - 1u64
+                while k > insert_at {
+                    let prev_name = best_names[k - 1u64].clone()
+                    let curr_name = best_names[k].clone()
+                    best_names[k - 1u64] = curr_name
+                    best_names[k] = prev_name
+                    let prev_dist = best_dist[k - 1u64]
+                    let curr_dist = best_dist[k]
+                    best_dist[k - 1u64] = curr_dist
+                    best_dist[k] = prev_dist
+                    k -= 1u64
+                }
+                if best_names.len() > 3u64 {
+                    let _ = best_names.try_pop()
+                    let _ = best_dist.try_pop()
+                }
+            }
+        }
+    }
+    best_names
+}
+
+/// Build the GitHub release update notice; returns empty when current or offline.
+///
+/// The update check is best-effort: network errors, GitHub API rate limits
+/// (HTTP 403/429), and malformed responses are silent so normal scans stay clean.
+pub fn update_notice() -> str needs { http.Client } {
+    let res = try {
+        fetch_text(LATEST_RELEASE_URL, 10_000u64)?
+    } catch {
+        SourceError { detail } => {
+            let _ = detail
+            return ""
+        },
+    }
+    if res.status != 200u16 {
+        return ""
+    }
+    match extract_release(res.body) {
+        .Some((tag, url)) => {
+            let remote: str = if tag.starts_with("v") {
+                tag[1u64..].clone()
+            } else {
+                tag.clone()
+            }
+            if remote != VERSION {
+                let out = "Update available! $VERSION --> $remote\n$url"
+                out
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+}

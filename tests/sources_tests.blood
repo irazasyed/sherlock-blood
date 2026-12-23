@@ -1,0 +1,292 @@
+/// Tests for filtering, exclusions, suggestions and remote notices.
+namespace sherlock.sources
+
+priv fn mini_manifest() -> sherlock.model.Manifest fails { sherlock.model.ManifestError } {
+    let json = r#"{
+        "GitHub": {"url": "https://github.com/{}", "urlMain": "https://github.com", "username_claimed": "x", "errorType": "status_code"},
+        "GitLab": {"url": "https://gitlab.com/{}", "urlMain": "https://gitlab.com", "username_claimed": "x", "errorType": "status_code"},
+        "Xvideos": {"url": "https://xv.test/{}", "urlMain": "https://xv.test", "username_claimed": "x", "errorType": "status_code", "isNSFW": true},
+        "PlainNSFW": {"url": "https://p.test/{}", "urlMain": "https://p.test", "username_claimed": "x", "errorType": "status_code", "isNSFW": true}
+    }"#
+    sherlock.sites.parse_manifest(json)?
+}
+
+test "NSFW filtering keeps explicitly requested sites" {
+    let m = mini_manifest()?
+    let opts = sherlock.cli.parse_args_with(["--site", "XVideos", "--site", "GitHub", "alice"], sherlock.cli.CliOptions {})?
+    let (sites, missing) = filter_sites(move m, opts)
+    assert missing.len() == 0u64
+    assert sites.len() == 2u64
+    assert sites[0u64].name == "GitHub"
+    assert sites[1u64].name == "Xvideos"
+}
+
+test "case-insensitive site selection reports missing names" {
+    let m = mini_manifest()?
+    let opts = sherlock.cli.parse_args_with(["--nsfw", "--site", "github", "--site", "GitHbu", "alice"], sherlock.cli.CliOptions {})?
+    let (sites, missing) = filter_sites(move m, opts)
+    assert sites.len() == 1u64
+    assert sites[0u64].name == "GitHub"
+    assert missing.len() == 1u64
+    assert missing[0u64] == "GitHbu"
+}
+
+test "close site suggestions find a typo but not unrelated names" {
+    let names: Vec<str> = ["GitHub", "GitLab", "Xvideos", "PlainNSFW"]
+    let suggestions = suggest_sites("GitHbu", names)
+    assert suggestions.len() >= 1u64
+    assert suggestions[0u64] == "GitHub"
+    let none = suggest_sites("zzzzzzzz", names)
+    assert none.len() == 0u64
+}
+
+test "digits, PR SHA and release payload extraction" {
+    assert is_digits("12345")
+    assert !is_digits("12a")
+    assert !is_digits("")
+    let pr = r#"{"head":{"sha":"abc123"},"number":7}"#
+    assert extract_pr_sha(pr) is .Some("abc123")
+    assert extract_pr_sha("{}") is .None
+    let release = r#"{"tag_name":"v9.9.9","html_url":"https://example.test/rel"}"#
+    match extract_release(release) {
+        .Some((tag, url)) => {
+            assert tag == "v9.9.9"
+            assert url == "https://example.test/rel"
+        },
+        .None => assert false,
+    }
+}
+
+test "manifest loading fetches source and applies exclusions" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Capture,
+        std.sys.Fs.Empty,
+    } {
+        let manifest_body = r#"{
+            "Reddit": {"url": "https://reddit.com/user/{}", "urlMain": "https://reddit.com", "username_claimed": "x", "errorType": "status_code"},
+            "Twitter": {"url": "https://twitter.com/{}", "urlMain": "https://twitter.com", "username_claimed": "x", "errorType": "status_code"},
+            "Keep": {"url": "https://keep.test/{}", "urlMain": "https://keep.test", "username_claimed": "x", "errorType": "status_code"}
+        }"#
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: MANIFEST_URL },
+            200u16,
+            manifest_body,
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: EXCLUSIONS_URL },
+            200u16,
+            "Reddit\nTwitter\n",
+        ))
+        let opts = sherlock.cli.parse_args_with(["--site", "reddit", "alice"], sherlock.cli.CliOptions {})?
+        let loaded = load_manifest(opts)?
+        assert loaded.sites.len() == 2u64
+        assert loaded.sites[0u64].name == "Reddit"
+        assert loaded.sites[1u64].name == "Keep"
+    }
+}
+
+test "failed exclusions fetch warns and keeps all sites" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Capture,
+        std.sys.Fs.Empty,
+    } {
+        let manifest_body = r#"{
+            "Keep": {"url": "https://keep.test/{}", "urlMain": "https://keep.test", "username_claimed": "x", "errorType": "status_code"}
+        }"#
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: MANIFEST_URL },
+            200u16,
+            manifest_body,
+        ))
+        let opts = sherlock.cli.parse_args_with(["alice"], sherlock.cli.CliOptions {})?
+        let loaded = load_manifest(opts)?
+        assert loaded.sites.len() == 1u64
+        let captured = std.sys.Stdio.Capture.stderr_text()?
+        assert captured.contains("Warning: Could not load exclusions")
+    }
+}
+
+test "update notice compares release tag to port version" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: LATEST_RELEASE_URL },
+            200u16,
+            r#"{"tag_name":"v9.9.9","html_url":"https://example.test/rel"}"#,
+        ))
+        let notice = update_notice()
+        assert notice.contains("Update available! 0.1.0 --> 9.9.9")
+        assert notice.contains("https://example.test/rel")
+    }
+}
+
+test "remote manifest failure falls back to bundled snapshot" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Capture,
+        std.sys.Fs.Empty,
+    } {
+        let opts = sherlock.cli.parse_args_with(["--ignore-exclusions", "alice"], sherlock.cli.CliOptions {})?
+        let loaded = load_manifest(opts)?
+        assert loaded.sites.len() == sherlock.manifest.BUNDLED_SITE_COUNT
+        let captured = std.sys.Stdio.Capture.stderr_text()?
+        assert captured.contains("Falling back to the site list bundled")
+    }
+}
+
+test "local custom JSON manifest loads from disk" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+    } {
+        let td = std.r#test.TempDir.with_prefix("sherlock-json")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(std.r#test.TempDir.path(td), "data.json")
+        std.sys.write_text(path, r#"{
+            "Only": {"url": "https://only.test/{}", "urlMain": "https://only.test", "username_claimed": "x", "errorType": "status_code"}
+        }"#)?
+        let opts = sherlock.cli.parse_args_with(["--json", path, "--ignore-exclusions", "alice"], sherlock.cli.CliOptions {})?
+        let loaded = load_manifest(opts)?
+        assert loaded.sites.len() == 1u64
+        assert loaded.sites[0u64].name == "Only"
+    }
+}
+
+test "fetch_text follows HTML redirects (upstream manifest 301)" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+    } {
+        let target = "https://raw.example.test/data.json"
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", target)?
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            http.StubMatch.Url { url: MANIFEST_URL },
+            http.StubReply.Ok { status: 301u16, headers: move headers },
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: target },
+            200u16,
+            "{\"Keep\":true}",
+        ))
+        let res = fetch_text(MANIFEST_URL, 1_000u64)?
+        assert res.status == 200u16
+        assert res.body == "{\"Keep\":true}"
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "update check is silent on GitHub rate limits" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: LATEST_RELEASE_URL },
+            403u16,
+            "{\"message\":\"API rate limit exceeded\"}",
+        ))
+        assert update_notice() == ""
+    }
+}
+
+test "repository endpoints point at irazasyed/sherlock-blood" {
+    assert sherlock.sources.REPO_URL == "https://github.com/irazasyed/sherlock-blood"
+    assert sherlock.sources.LATEST_RELEASE_URL == "https://api.github.com/repos/irazasyed/sherlock-blood/releases/latest"
+    assert sherlock.sources.PULLS_API_URL == "https://api.github.com/repos/irazasyed/sherlock-blood/pulls/"
+}
+
+test "PR number loads manifest from irazasyed/sherlock-blood raw commit" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Capture,
+        std.sys.Fs.Empty,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://api.github.com/repos/irazasyed/sherlock-blood/pulls/7" },
+            200u16,
+            r#"{"head":{"sha":"abc123"}}"#,
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://raw.githubusercontent.com/irazasyed/sherlock-blood/abc123/resources/data.json" },
+            200u16,
+            r#"{"ForkOnly":{"url":"https://fork.test/{}","urlMain":"https://fork.test","username_claimed":"x","errorType":"status_code"}}"#,
+        ))
+        let opts = sherlock.cli.parse_args_with(["--json", "7", "--ignore-exclusions", "alice"], sherlock.cli.CliOptions {})?
+        let loaded = load_manifest(opts)?
+        assert loaded.sites.len() == 1u64
+        assert loaded.sites[0u64].name == "ForkOnly"
+    }
+}
+
+test "built-in tag filters and exclusions" {
+    let m = mini_manifest()?
+    let opts = sherlock.cli.parse_args_with(["--tag", "coding", "alice"], sherlock.cli.CliOptions {})?
+    let (sites, missing) = filter_sites(move m, opts)
+    assert missing.len() == 0u64
+    assert sites.len() == 2u64
+    assert sites[0u64].name == "GitHub"
+    assert sites[1u64].name == "GitLab"
+
+    let m2 = mini_manifest()?
+    let opts2 = sherlock.cli.parse_args_with(["--nsfw", "--exclude-tag", "coding", "alice"], sherlock.cli.CliOptions {})?
+    let (sites2, _missing2) = filter_sites(move m2, opts2)
+    assert sites2.len() == 2u64
+    assert sites2[0u64].name == "Xvideos"
+    assert sites2[1u64].name == "PlainNSFW"
+
+    let m3 = mini_manifest()?
+    let opts3 = sherlock.cli.parse_args_with(["--tag", "gaming", "alice"], sherlock.cli.CliOptions {})?
+    let (sites3, _missing3) = filter_sites(move m3, opts3)
+    assert sites3.len() == 0u64
+}
+
+test "manifest cache avoids repeat remote fetch" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+    } {
+        let td = std.r#test.TempDir.with_prefix("sherlock-mcache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_path = std.path.join(std.r#test.TempDir.path(td), "manifest.json")
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: MANIFEST_URL },
+            200u16,
+            r#"{"Cached":{"url":"https://cached.test/{}","urlMain":"https://cached.test","username_claimed":"x","errorType":"status_code"}}"#,
+        ))
+        let opts = sherlock.cli.parse_args_with(
+            ["--ignore-exclusions", "--manifest-cache", cache_path.clone(), "alice"],
+            sherlock.cli.CliOptions {},
+        )?
+        let first = load_manifest(opts)?
+        assert first.sites.len() == 1u64
+        assert first.sites[0u64].name == "Cached"
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let opts2 = sherlock.cli.parse_args_with(
+            ["--ignore-exclusions", "--manifest-cache", cache_path.clone(), "alice"],
+            sherlock.cli.CliOptions {},
+        )?
+        let second = load_manifest(opts2)?
+        assert second.sites.len() == 1u64
+        assert second.sites[0u64].name == "Cached"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

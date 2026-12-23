@@ -1,0 +1,116 @@
+/// Pure verdict rules ported from upstream `sherlock.py`.
+namespace sherlock.check
+
+/// Substrings that identify bot/WAF interstitials rather than profile pages.
+pub const WAF_BODY_HITS: [str; 13] = [
+    r#".loading-spinner{visibility:hidden}body.no-js .challenge-running{display:none}body.dark{background-color:#222;color:#d9d9d9}body.dark a{color:#fff}body.dark a:hover{color:#ee730a;text-decoration:underline}body.dark .lds-ring div{border-color:#999 transparent transparent}body.dark .font-red{color:#b20f03}body.dark"#,
+    r#"<span id="challenge-error-text">"#,
+    r#"AwsWafIntegration.forceRefreshToken"#,
+    r#"{return l.onPageView}}),Object.defineProperty(r,"perimeterxIdentifiers",{enumerable:"#,
+    r#"name="jsc_token""#,
+    r#"fetch('/validate-captcha', {"#,
+    r#"Client does not have access rights to the content so server is rejecting to give proper response."#,
+    r#"SlardarWAF"#,
+    r#"<title>Client Challenge</title>"#,
+    r#"window.POW_CHALLENGE_DATA="#,
+    r#"<h1>Just a moment...</h1>"#,
+    r#"<title>Security Verification</title>"#,
+    r#"onload="onCaptchaScriptLoaded()""#,
+]
+
+/// Whether the body or headers contain a known bot-detection fingerprint.
+pub fn is_waf(body: str, cf_mitigated_challenge: bool) -> bool {
+    if cf_mitigated_challenge {
+        return true
+    }
+    for hit in WAF_BODY_HITS {
+        if body.contains(hit) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify a `message`-type site from its response body and status.
+pub fn check_message_query_status(
+    response_text: str,
+    errors: Vec<str>,
+    status_code: u16,
+) -> sherlock.model.QueryStatus {
+    for msg in errors {
+        if response_text.contains(msg) {
+            return .Available
+        }
+    }
+    if status_code >= 500u16 || status_code == 403u16 || status_code == 429u16 {
+        return .Unknown
+    }
+    .Claimed
+}
+
+/// Whether a response status means the server did not really answer.
+pub fn server_did_not_answer(status_code: u16, error_codes: Vec<u64>) -> bool {
+    let status: u64 = status_code.to_u64()
+    for code in error_codes {
+        if code == status {
+            return false
+        }
+    }
+    status_code == 429u16 || (status_code >= 500u16 && status_code < 600u16)
+}
+
+/// Whether any errorCode entry equals `status_code`.
+pub fn in_error_codes(status_code: u16, error_codes: Vec<u64>) -> bool {
+    let status: u64 = status_code.to_u64()
+    for code in error_codes {
+        if code == status {
+            return true
+        }
+    }
+    false
+}
+
+/// Upstream response classification for a server that answered.
+pub fn classify_response(
+    types: sherlock.model.ErrorTypes,
+    errors: Vec<str>,
+    error_codes: Vec<u64>,
+    status_code: u16,
+    body: str,
+    cf_mitigated_challenge: bool,
+) -> sherlock.model.QueryStatus {
+    let query_status: sherlock.model.QueryStatus = .Unknown
+    if is_waf(body, cf_mitigated_challenge) {
+        query_status = .Waf
+    } else {
+        let no_answer: bool = server_did_not_answer(status_code, error_codes)
+        if types.message {
+            query_status = check_message_query_status(body, errors, status_code)
+            // A 403 block page must not be turned into "available" merely
+            // because the marker text is missing from its body.
+            if status_code == 403u16 && !in_error_codes(403u16, error_codes) {
+                no_answer = true
+            }
+        }
+        if types.status_code && query_status != .Available {
+            query_status = .Claimed
+            if error_codes.len() > 0u64 && in_error_codes(status_code, error_codes) {
+                query_status = .Available
+            } else if no_answer {
+                query_status = .Unknown
+            } else if status_code >= 300u16 || status_code < 200u16 {
+                query_status = .Available
+            }
+        }
+        if types.response_url && query_status != .Available {
+            if status_code >= 200u16 && status_code < 300u16 {
+                query_status = .Claimed
+            } else if no_answer {
+                query_status = .Unknown
+            } else {
+                query_status = .Available
+            }
+        }
+    }
+    query_status
+}

@@ -1,0 +1,469 @@
+/// Result report writers (txt, csv and xlsx).
+namespace sherlock.report
+
+/// Failure raised when a username cannot be turned into a safe output filename.
+pub struct PathError {
+    pub detail: str,
+}
+
+/// Tabular report filtering choices (`--print-found`, `--print-all`).
+@derive(Copy)
+pub struct ReportOptions {
+    pub print_found: bool = true,
+    pub print_all: bool = false,
+}
+
+/// Reduce a username to a single safe filename component, matching upstream.
+pub fn safe_result_filename(username: str) -> str fails { PathError } {
+    let slashes = std.text.replace(username, "\\", "/")
+    let parts = slashes.split("/")
+    let last = parts[parts.len() - 1u64]
+    let filename = std.text.replace(last, ":", "_")
+    if filename.len() == 0u64 || filename == "." || filename == ".." {
+        fail PathError { detail: "username cannot be used to name a result file" }
+    }
+    for i in 0..filename.len() {
+        if filename.byte(i) == 0u8 {
+            fail PathError { detail: "username cannot be used to name a result file" }
+        }
+    }
+    filename
+}
+
+/// Compute the output path for one username and report extension.
+pub fn report_path(
+    username: str,
+    extension: str,
+    output: Option<str>,
+    folderoutput: Option<str>,
+    prefix: str,
+) -> str fails { PathError } {
+    if output is .Some(path) {
+        return path.clone()
+    }
+    let base = safe_result_filename(username)?
+    let composed = std.text.with_capacity(prefix.len() + base.len() + extension.len() + 1u64)
+    composed.push(prefix)
+    composed.push(base)
+    composed.push(".")
+    composed.push(extension)
+    let filename = safe_result_filename(composed)?
+    if folderoutput is .Some(folder) {
+        return std.path.join(folder, filename)
+    }
+    filename
+}
+
+/// Whether a result belongs in a tabular report.
+pub fn include_report_row(
+    result: sherlock.model.SiteResult,
+    options: ReportOptions,
+) -> bool {
+    if options.print_found && !options.print_all && result.status != .Claimed {
+        return false
+    }
+    true
+}
+
+/// Neutralize spreadsheet formula prefixes.
+pub fn spreadsheet_safe(value: str) -> str {
+    if value.starts_with("=")
+        || value.starts_with("+")
+        || value.starts_with("-")
+        || value.starts_with("@")
+        || value.starts_with("\t")
+        || value.starts_with("\r")
+    {
+        let out = "'"
+        out.push(value)
+        return out
+    }
+    value.clone()
+}
+
+/// Render the `http_status` column (`""` for illegal, `"?"` for transport failure).
+pub fn http_status_text(result: sherlock.model.SiteResult) -> str {
+    if result.status is .Illegal {
+        return ""
+    }
+    if result.http_status is .Some(code) {
+        let out = ""
+        out.push_u64(code.to_u64())
+        return out
+    }
+    "?"
+}
+
+/// Render response time in seconds with up to six decimals, or empty when unrecorded.
+pub fn response_time_text(result: sherlock.model.SiteResult) -> str {
+    if result.query_time_ms is .Some(ms) {
+        let seconds: f64 = ms.to_f64() / 1000.0
+        let out = ""
+        std.text.push_f64_trimmed(mut out, seconds, 6u8)
+        return out
+    }
+    ""
+}
+
+/// Write the upstream `.txt` report.
+pub fn write_txt_report(
+    path: str,
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: str = std.text.with_capacity(1024u64)
+    let exists: u64 = 0u64
+    for result in results {
+        if result.status is .Claimed {
+            exists += 1u64
+            out.push(result.url_user)
+            out.push("\n")
+        }
+    }
+    out.push("Total Websites Username Detected On : ")
+    out.push_u64(exists)
+    out.push("\n")
+    let _ = username
+    std.sys.write_text(path, out)?
+}
+
+/// Append one CSV field, escaping quotes and delimiters character-safely.
+priv fn push_csv_text(mut out: str, value: str) {
+    let needs_quotes: bool = value.contains(",")
+        || value.contains("\"")
+        || value.contains("\n")
+        || value.contains("\r")
+    if !needs_quotes {
+        out.push(value)
+        return
+    }
+    out.push("\"")
+    let chars = value.chars()
+    for c in chars {
+        if c == '"' {
+            out.push("\"\"")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+}
+
+/// Write the upstream `.csv` report (with spreadsheet-formula protection).
+pub fn write_csv_report(
+    path: str,
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+    options: ReportOptions,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: str = std.text.with_capacity(2048u64)
+    out.push("username,name,url_main,url_user,exists,http_status,response_time_s\r\n")
+    for result in results {
+        if include_report_row(result, options) {
+            push_csv_text(mut out, spreadsheet_safe(username))
+            out.push(",")
+            push_csv_text(mut out, spreadsheet_safe(result.site_name))
+            out.push(",")
+            push_csv_text(mut out, spreadsheet_safe(result.url_main))
+            out.push(",")
+            push_csv_text(mut out, spreadsheet_safe(result.url_user))
+            out.push(",")
+            out.push(result.status.label())
+            out.push(",")
+            out.push(http_status_text(result))
+            out.push(",")
+            out.push(response_time_text(result))
+            out.push("\r\n")
+        }
+    }
+    std.sys.write_text(path, out)?
+}
+
+/// Strip control characters illegal in XML 1.0.
+priv fn xlsx_safe(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len())
+    let chars = value.chars()
+    for c in chars {
+        let illegal: bool = c < 0x20u32 && c != 0x09u32 && c != 0x0au32 && c != 0x0du32
+        if !illegal {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Escape text for XML element content and attribute values.
+priv fn xml_escape(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len())
+    let chars = value.chars()
+    for c in chars {
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else if c == '\'' {
+            out.push("&apos;")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Spreadsheet cell text safe for XLSX (legal XML, not a formula).
+priv fn xlsx_cell(value: str) -> str {
+    spreadsheet_safe(xlsx_safe(value))
+}
+
+const XLSX_COLUMNS: [str; 7] = ["A", "B", "C", "D", "E", "F", "G"]
+
+/// Append one inline-string cell.
+priv fn push_xlsx_text_cell(mut xml: str, col: u64, row: u64, text: str) {
+    xml.push("<c r=\"")
+    xml.push(XLSX_COLUMNS[col])
+    xml.push_u64(row)
+    xml.push("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+    xml.push(xml_escape(text))
+    xml.push("</t></is></c>")
+}
+
+/// Append one numeric cell.
+priv fn push_xlsx_number_cell(mut xml: str, col: u64, row: u64, value: str) {
+    xml.push("<c r=\"")
+    xml.push(XLSX_COLUMNS[col])
+    xml.push_u64(row)
+    xml.push("\"><v>")
+    xml.push(value)
+    xml.push("</v></c>")
+}
+
+/// Build one XLSX worksheet XML document.
+priv fn build_sheet_xml(
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+    options: ReportOptions,
+) -> str {
+    let xml = std.text.with_capacity(4096u64)
+    xml.push("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
+    xml.push("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+    xml.push("<row r=\"1\">")
+    let headers: Vec<str> = [
+        "username",
+        "name",
+        "url_main",
+        "url_user",
+        "exists",
+        "http_status",
+        "response_time_s",
+    ]
+    for col in 0..headers.len() {
+        push_xlsx_text_cell(mut xml, col, 1u64, headers[col])
+    }
+    xml.push("</row>")
+    let row: u64 = 1u64
+    for result in results {
+        if include_report_row(result, options) {
+            row += 1u64
+            xml.push("<row r=\"")
+            xml.push_u64(row)
+            xml.push("\">")
+            push_xlsx_text_cell(mut xml, 0u64, row, xlsx_cell(username))
+            push_xlsx_text_cell(mut xml, 1u64, row, xlsx_cell(result.site_name))
+            push_xlsx_text_cell(mut xml, 2u64, row, xlsx_cell(result.url_main))
+            push_xlsx_text_cell(mut xml, 3u64, row, xlsx_cell(result.url_user))
+            push_xlsx_text_cell(mut xml, 4u64, row, result.status.label())
+            if result.status != .Illegal && result.http_status is .Some(code) {
+                push_xlsx_number_cell(mut xml, 5u64, row, http_status_text(result))
+                let _ = code
+            } else {
+                push_xlsx_text_cell(mut xml, 5u64, row, http_status_text(result))
+            }
+            if result.query_time_ms is .Some(ms) {
+                push_xlsx_number_cell(mut xml, 6u64, row, response_time_text(result))
+                let _ = ms
+            } else {
+                push_xlsx_text_cell(mut xml, 6u64, row, "")
+            }
+            xml.push("</row>")
+        }
+    }
+    xml.push("</sheetData></worksheet>")
+    xml
+}
+
+/// Write a minimal valid XLSX workbook using the Blood zip package.
+pub fn write_xlsx_report(
+    path: str,
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+    options: ReportOptions,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let archive = zip.Archive.new()
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    let workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let workbook_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    let sheet = build_sheet_xml(username, results, options)
+    archive.put("[Content_Types].xml", std.bytes.of_str(content_types), .Deflated)?
+    archive.put("_rels/.rels", std.bytes.of_str(root_rels), .Deflated)?
+    archive.put("xl/workbook.xml", std.bytes.of_str(workbook), .Deflated)?
+    archive.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(workbook_rels), .Deflated)?
+    archive.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated)?
+    let bytes = archive.to_bytes()
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Serialize all results for one username as a JSON object.
+pub fn results_json(
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+) -> str {
+    let out = std.text.with_capacity(1024u64)
+    out.push("{\"username\":")
+    out.push(std.json.encode(username))
+    out.push(",\"results\":[")
+    let first: bool = true
+    for result in results {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(sherlock.output.result_json(result))
+    }
+    out.push("]}")
+    out
+}
+
+/// Write a JSON report file.
+pub fn write_json_report(
+    path: str,
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = results_json(username, results)
+    text.push("\n")
+    std.sys.write_text(path, text)?
+}
+
+/// Write a self-contained HTML report with filters, search and evidence snippets.
+pub fn write_html_report(
+    path: str,
+    username: str,
+    results: Vec<sherlock.model.SiteResult>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = results.len()
+    let claimed: u64 = 0u64
+    let available: u64 = 0u64
+    let unknown: u64 = 0u64
+    let blocked: u64 = 0u64
+    for result in results {
+        match result.status {
+            .Claimed => claimed += 1u64,
+            .Available => available += 1u64,
+            .Unknown => unknown += 1u64,
+            .Waf => blocked += 1u64,
+            .Illegal => (),
+        }
+    }
+    let html = std.text.with_capacity(8192u64)
+    html.push("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    html.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    html.push("<title>Sherlock Blood report - ")
+    html.push(xml_escape(username))
+    html.push("</title><style>")
+    html.push(":root{color-scheme:dark}body{margin:0;padding:2rem;background:#0b0d12;color:#e6e8ef;font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}")
+    html.push("h1{margin:0 0 .25rem;font-size:1.7rem}p.meta{color:#8d96ad;margin:.25rem 0 1.25rem}")
+    html.push(".summary{display:flex;gap:.75rem;flex-wrap:wrap;margin:1rem 0}.card{background:#141824;border:1px solid #252b3d;border-radius:10px;padding:.65rem 1rem;min-width:110px}")
+    html.push(".card b{display:block;font-size:1.4rem}.claimed{color:#4ade80}.available{color:#94a3b8}.unknown{color:#fbbf24}.waf{color:#fb7185}")
+    html.push(".controls{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}button,input{background:#141824;color:#e6e8ef;border:1px solid #2b3347;border-radius:8px;padding:.45rem .75rem;font:inherit}")
+    html.push("button{cursor:pointer}button.active{border-color:#7c3aed;background:#241c3e}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:.6rem .5rem;border-bottom:1px solid #1d2230;vertical-align:top}")
+    html.push("th{color:#8d96ad;font-weight:600;position:sticky;top:0;background:#0b0d12}td a{color:#93c5fd;word-break:break-all}")
+    html.push("details{margin-top:.25rem;color:#94a3b8}pre{white-space:pre-wrap;word-break:break-word;background:#111522;padding:.5rem;border-radius:6px;max-width:70ch}")
+    html.push("</style></head><body>")
+    html.push("<h1>Sherlock <span class=\"claimed\">Blood</span></h1>")
+    html.push("<p class=\"meta\">username: <strong>")
+    html.push(xml_escape(username))
+    html.push("</strong> &middot; "
+    )
+    html.push_u64(total)
+    html.push(" targets checked</p><div class=\"summary\">")
+    html.push("<div class=\"card claimed\"><b>")
+    html.push_u64(claimed)
+    html.push("</b>claimed</div><div class=\"card available\"><b>")
+    html.push_u64(available)
+    html.push("</b>available</div><div class=\"card unknown\"><b>")
+    html.push_u64(unknown)
+    html.push("</b>unknown</div><div class=\"card waf\"><b>")
+    html.push_u64(blocked)
+    html.push("</b>blocked</div></div>")
+    html.push("<div class=\"controls\"><button class=\"active\" onclick=\"flt('all',this)\">All</button>")
+    html.push("<button onclick=\"flt('Claimed',this)\">Claimed</button><button onclick=\"flt('Available',this)\">Available</button>")
+    html.push("<button onclick=\"flt('Unknown',this)\">Unknown</button><button onclick=\"flt('WAF',this)\">WAF</button>")
+    html.push("<button onclick=\"flt('Illegal',this)\">Illegal</button>")
+    html.push("<input id=\"q\" placeholder=\"filter site or URL\" oninput=\"searchRows()\"></div>")
+    html.push("<table><thead><tr><th>Site</th><th>Status</th><th>Profile</th><th>HTTP</th><th>Time</th><th>Evidence</th></tr></thead><tbody id=\"rows\">")
+    for result in results {
+        let status_label = result.status.label()
+        html.push("<tr data-status=\"")
+        html.push(status_label)
+        html.push("\"><td>")
+        html.push(xml_escape(result.site_name))
+        html.push("</td><td class=\"")
+        match result.status {
+            .Claimed => html.push("claimed"),
+            .Available => html.push("available"),
+            .Unknown => html.push("unknown"),
+            .Waf => html.push("waf"),
+            .Illegal => html.push("unknown"),
+        }
+        html.push("\">")
+        html.push(status_label)
+        html.push("</td><td>")
+        if result.url_user.len() > 0u64 {
+            html.push("<a href=\"")
+            html.push(xml_escape(result.url_user))
+            html.push("\" rel=\"noopener noreferrer\">")
+            html.push(xml_escape(result.url_user))
+            html.push("</a>")
+        } else {
+            html.push("-")
+        }
+        html.push("</td><td>")
+        html.push(http_status_text(result))
+        html.push("</td><td>")
+        html.push(response_time_text(result))
+        html.push("</td><td>")
+        if result.context is .Some(ctx) {
+            html.push(xml_escape(ctx))
+        }
+        if result.evidence.len() > 0u64 {
+            html.push("<details><summary>response snippet</summary><pre>")
+            html.push(xml_escape(result.evidence))
+            html.push("</pre></details>")
+        }
+        html.push("</td></tr>")
+    }
+    html.push("</tbody></table><script>var active='all';")
+    html.push("function vis(r){if(r.dataset.status!==active&&active!=='all'){return false}var q=document.getElementById('q').value.toLowerCase();return q===''||r.innerText.toLowerCase().includes(q)}")
+    html.push("function apply(){var rs=document.querySelectorAll('#rows tr');for(var i=0;i<rs.length;i++){rs[i].style.display=vis(rs[i])?'':'none'}}")
+    html.push("function flt(s,b){active=s;var bs=document.querySelectorAll('.controls button');for(var i=0;i<bs.length;i++){bs[i].className=''}b.className='active';apply()}")
+    html.push("function searchRows(){apply()}</script></body></html>")
+    std.sys.write_text(path, html)?
+}
+
+/// Write streaming JSONL results to a file.
+pub fn write_jsonl_report(
+    path: str,
+    results: Vec<sherlock.model.SiteResult>,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.text.with_capacity(2048u64)
+    for result in results {
+        out.push(sherlock.output.result_json(result))
+        out.push("\n")
+    }
+    std.sys.write_text(path, out)?
+}

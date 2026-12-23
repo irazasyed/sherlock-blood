@@ -1,0 +1,54 @@
+name: Bug report
+description: Report incorrect behavior, crashes, or unexpected output.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Sherlock Blood. Please redact proxy credentials and private data before posting logs.
+  - type: input
+    id: blood_version
+    attributes:
+      label: Blood version
+      description: Output of `blood --version`
+      placeholder: "blood 0.0.20 (...)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+      placeholder: "macOS 15 arm64 / Ubuntu 24.04 x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and manifest
+      description: Exact command; include a minimal custom manifest or manifest entry if relevant.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include stdout/stderr; redact secrets.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and reproduced with the latest snapshot.
+          required: true
+        - label: I removed proxy credentials, tokens, and private usernames from logs.
+          required: true

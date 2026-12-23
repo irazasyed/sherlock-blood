@@ -1,0 +1,83 @@
+/// Verdict-rule tests mirroring upstream offline cases.
+namespace sherlock.check
+
+priv fn status_types() -> sherlock.model.ErrorTypes {
+    sherlock.model.ErrorTypes { status_code: true }
+}
+
+priv fn message_types() -> sherlock.model.ErrorTypes {
+    sherlock.model.ErrorTypes { message: true }
+}
+
+test "message checks match upstream" {
+    assert check_message_query_status("{\"valid\":true}", ["\"valid\":true"], 200u16) is .Available
+    assert check_message_query_status("{\"status\":\"success\"}", ["\"valid\":true"], 200u16) is .Claimed
+    assert check_message_query_status("Bad Gateway", ["\"valid\":true"], 502u16) is .Unknown
+    assert check_message_query_status("user not found", ["no such user", "not found"], 200u16) is .Available
+    assert check_message_query_status("profile page", ["no such user"], 200u16) is .Claimed
+    assert check_message_query_status("rate limited", ["no such user"], 429u16) is .Unknown
+    assert check_message_query_status("blocked", ["no such user"], 403u16) is .Unknown
+}
+
+test "server failure and rate limits are unknown unless listed" {
+    assert server_did_not_answer(429u16, [])
+    assert server_did_not_answer(500u16, [])
+    assert server_did_not_answer(502u16, [404u64])
+    assert !server_did_not_answer(500u16, [500u64])
+    assert !server_did_not_answer(404u16, [])
+    assert !server_did_not_answer(400u16, [])
+}
+
+test "status-code classification" {
+    assert classify_response(status_types(), [], [], 200u16, "ok", false) is .Claimed
+    assert classify_response(status_types(), [], [], 204u16, "", false) is .Claimed
+    assert classify_response(status_types(), [], [], 404u16, "", false) is .Available
+    assert classify_response(status_types(), [], [200u64], 200u16, "", false) is .Available
+    assert classify_response(status_types(), [], [404u64], 200u16, "", false) is .Claimed
+    assert classify_response(status_types(), [], [404u64, 410u64], 200u16, "", false) is .Claimed
+    assert classify_response(status_types(), [], [], 302u16, "", false) is .Available
+    assert classify_response(status_types(), [], [], 429u16, "", false) is .Unknown
+    assert classify_response(status_types(), [], [], 503u16, "", false) is .Unknown
+    assert classify_response(status_types(), [], [503u64], 503u16, "", false) is .Available
+}
+
+test "message classification" {
+    let msgs: Vec<str> = ["Not Found", "User does not exist"]
+    assert classify_response(message_types(), msgs, [], 200u16, "Not Found", false) is .Available
+    assert classify_response(message_types(), msgs, [], 200u16, "User does not exist", false) is .Available
+    assert classify_response(message_types(), msgs, [], 200u16, "profile page", false) is .Claimed
+    assert classify_response(message_types(), msgs, [], 500u16, "profile page", false) is .Unknown
+    assert classify_response(message_types(), msgs, [], 403u16, "profile page", false) is .Unknown
+}
+
+test "response_url classification without following redirects" {
+    let types = sherlock.model.ErrorTypes { response_url: true }
+    assert classify_response(types, [], [], 200u16, "profile", false) is .Claimed
+    assert classify_response(types, [], [], 302u16, "", false) is .Available
+    assert classify_response(types, [], [], 404u16, "", false) is .Available
+    assert classify_response(types, [], [], 503u16, "", false) is .Unknown
+}
+
+test "combined message and status_code agree" {
+    let types = sherlock.model.ErrorTypes { message: true, status_code: true }
+    let msgs: Vec<str> = ["no such user"]
+    assert classify_response(types, msgs, [], 200u16, "profile page", false) is .Claimed
+    assert classify_response(types, msgs, [], 200u16, "no such user", false) is .Available
+    assert classify_response(types, msgs, [], 404u16, "profile page", false) is .Available
+    assert classify_response(types, msgs, [], 500u16, "profile page", false) is .Unknown
+}
+
+test "status_code plus response_url" {
+    let types = sherlock.model.ErrorTypes { status_code: true, response_url: true }
+    assert classify_response(types, [], [], 200u16, "", false) is .Claimed
+    assert classify_response(types, [], [], 404u16, "", false) is .Available
+}
+
+test "WAF fingerprints win over ordinary checks" {
+    assert is_waf("<span id=\"challenge-error-text\">", false)
+    assert is_waf("AwsWafIntegration.forceRefreshToken", false)
+    assert is_waf("<title>Client Challenge</title>", false)
+    assert is_waf("ordinary", true)
+    assert !is_waf("ordinary status page", false)
+    assert classify_response(message_types(), ["no such user"], [], 200u16, "AwsWafIntegration.forceRefreshToken", false) is .Waf
+}

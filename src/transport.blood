@@ -1,0 +1,180 @@
+/// Optional curl-backed transport for proxies, IPv6, and system TLS.
+namespace sherlock.transport
+
+/// Decoded reply from curl.
+pub struct CurlReply {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// Failure launching or parsing curl.
+pub struct CurlError {
+    pub detail: str,
+}
+
+/// Case-insensitive header lookup over a header list.
+pub fn header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for (key, value) in headers {
+        if std.text.eq_ignore_ascii_case(key, name) {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+/// Append one curl command argument.
+priv fn arg(mut cmd: std.sys.Command, value: str) {
+    std.sys.arg(mut cmd, value)
+}
+
+/// Find the end of the HTTP header block, returning `(header_end, body_start)`.
+priv fn header_bounds(raw: [u8]) -> (u64, u64) {
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return (i, i + 4u64)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j + 1u64 < raw.len() {
+        if raw[j] == 10u8 && raw[j + 1u64] == 10u8 {
+            return (j, j + 2u64)
+        }
+        j += 1u64
+    }
+    (raw.len(), raw.len())
+}
+
+/// Parse curl `-i` output into status, headers, and body bytes.
+priv fn parse_reply(raw: [u8]) -> CurlReply fails { CurlError } {
+    let (header_end, body_start) = header_bounds(raw)
+    let header_text = std.text.from_utf8_lossy(raw[0..header_end])
+    let status: u16 = 0u16
+    let headers: Vec<(str, str)> = []
+    let saw_status: bool = false
+    for line in header_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("HTTP/") {
+            let parts = trimmed.split(" ")
+            if parts.len() >= 2u64 {
+                let code_text = parts[1u64]
+                let parsed: Option<u16> = try {
+                    Option.Some(std.num.parse_u16(code_text)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                    std.Overflow { .. } => Option.None,
+                }
+                if parsed is .Some(code) {
+                    status = code
+                    saw_status = true
+                    // Drop stale headers when a new response block starts.
+                    headers.clear()
+                }
+            }
+        } else if trimmed.len() > 0u64 {
+            let colon_opt: Option<u64> = try {
+                Option.Some(trimmed.find(":")?)
+            } catch {
+                NotFound { .. } => Option.None,
+            }
+            if colon_opt is .Some(colon) {
+                let name = trimmed[0..colon].trim()
+                let value = trimmed[colon + 1u64..].trim()
+                headers.push((name, value))
+            }
+        }
+    }
+    if !saw_status {
+        let snippet = if header_text.len() > 200u64 { header_text[0..200u64].clone() } else { header_text.clone() }
+        fail CurlError { detail: "curl returned no HTTP status: $snippet" }
+    }
+    let body: Vec<u8> = []
+    let at: u64 = body_start
+    while at < raw.len() {
+        body.push(raw[at])
+        at += 1u64
+    }
+    CurlReply { status, headers, body }
+}
+
+/// Run one HTTP request through the system `curl` binary.
+pub fn curl_execute(
+    req: http.ClientRequest,
+    timeout_ms: u64,
+    proxy: Option<str>,
+) -> CurlReply needs { std.sys.Process } fails { CurlError } {
+    let cmd = std.sys.command("curl")
+    arg(mut cmd, "-sS")
+    if req.method is .Head {
+        arg(mut cmd, "-I")
+    } else {
+        arg(mut cmd, "-i")
+        arg(mut cmd, "-X")
+        arg(mut cmd, http.method_name(req.method))
+    }
+    arg(mut cmd, "--compressed")
+    arg(mut cmd, "--max-redirs")
+    arg(mut cmd, "0")
+    let seconds: f64 = timeout_ms.to_f64() / 1000.0
+    if seconds < 0.001 {
+        seconds = 0.001
+    }
+    let timeout_text = ""
+    std.text.push_f64_trimmed(mut timeout_text, seconds, 3u8)
+    arg(mut cmd, "--max-time")
+    arg(mut cmd, timeout_text)
+    arg(mut cmd, "--connect-timeout")
+    arg(mut cmd, timeout_text)
+    if proxy is .Some(proxy_url) {
+        arg(mut cmd, "-x")
+        arg(mut cmd, proxy_url)
+    }
+
+    let entries = req.headers.entries()
+    let has_content_type = req.headers.contains("Content-Type")
+    for entry in entries {
+        let header_value = std.text.from_utf8_lossy(entry.value)
+        let header_line = entry.name.clone()
+        header_line.push(": ")
+        header_line.push(header_value)
+        arg(mut cmd, "-H")
+        arg(mut cmd, header_line)
+    }
+    if !has_content_type && req.body.default_content_type() is .Some(content_type) {
+        let header_line = "Content-Type: "
+        header_line.push(content_type)
+        arg(mut cmd, "-H")
+        arg(mut cmd, header_line)
+    }
+
+    match req.body {
+        .Empty => (),
+        .Text { data } => {
+            arg(mut cmd, "--data-binary")
+            arg(mut cmd, data)
+        },
+        .Json { data } => {
+            arg(mut cmd, "--data-binary")
+            arg(mut cmd, data)
+        },
+        .Bytes { data } => {
+            arg(mut cmd, "--data-binary")
+            arg(mut cmd, std.text.from_utf8_lossy(data))
+        },
+    }
+    arg(mut cmd, req.url)
+
+    let out = try {
+        std.sys.run_bytes(cmd, 8_388_608u64)?
+    } catch {
+        std.sys.IoError { .. } => fail CurlError { detail: "could not launch curl (is curl installed?)" },
+    }
+    if out.stdout.len() == 0u64 {
+        let stderr_text = std.text.from_utf8_lossy(out.stderr)
+        let detail = if stderr_text.len() > 0u64 { "curl failed: $stderr_text" } else { "curl returned an empty response" }
+        fail CurlError { detail }
+    }
+    parse_reply(out.stdout)?
+}
