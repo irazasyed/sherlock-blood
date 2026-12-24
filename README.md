@@ -100,7 +100,7 @@ No Python runtime is needed for the built binary.
 ### Install Blood
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.20
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
