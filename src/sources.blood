@@ -2,7 +2,7 @@
 namespace sherlock.sources
 
 /// Blood port release version (matches package.blood).
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 /// Upstream Sherlock snapshot version used for compatibility and manifest data.
 pub const UPSTREAM_VERSION: str = "0.16.2"
 pub const SHORT_NAME: str = "Sherlock"
@@ -74,7 +74,7 @@ pub fn fetch_text(
         let req = try {
             http.ClientRequest.get(current)
                 .with_timeout(timeout)
-                .with_header("User-Agent", "sherlock-blood/0.1.0")?
+                .with_header("User-Agent", "sherlock-blood/0.1.1")?
         } catch {
             err => {
                 let _ = err
@@ -504,6 +504,36 @@ pub fn suggest_sites(missing: str, available: Vec<str>) -> Vec<str> {
     best_names
 }
 
+/// Whether dotted numeric `remote` is newer than `current` (e.g. 0.2.0 > 0.1.9).
+priv fn version_newer(remote: str, current: str) -> bool {
+    let newer = remote.split(".")
+    let older = current.split(".")
+    if newer.len() != 3u64 || older.len() != 3u64 {
+        return false
+    }
+    for i in 0..3 {
+        let a: u64 = try {
+            std.num.parse_u64(newer[i])?
+        } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        let b: u64 = try {
+            std.num.parse_u64(older[i])?
+        } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        if a > b {
+            return true
+        }
+        if a < b {
+            return false
+        }
+    }
+    false
+}
+
 /// Build the GitHub release update notice; returns empty when current or offline.
 ///
 /// The update check is best-effort: network errors, GitHub API rate limits
@@ -527,7 +557,7 @@ pub fn update_notice() -> str needs { http.Client } {
             } else {
                 tag.clone()
             }
-            if remote != VERSION {
+            if version_newer(remote, VERSION) {
                 let out = "Update available! $VERSION --> $remote\n$url"
                 out
             } else {

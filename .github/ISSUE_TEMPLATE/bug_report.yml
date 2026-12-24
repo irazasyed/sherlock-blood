@@ -12,7 +12,7 @@ body:
     attributes:
       label: Blood version
       description: Output of `blood --version`
-      placeholder: "blood 0.0.20 (...)"
+      placeholder: "blood 0.0.22 (...)"
     validations:
       required: true
   - type: input

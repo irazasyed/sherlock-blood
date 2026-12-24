@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — Blood 0.0.22 update
+
+- Updated local toolchain, `package.lock`, CI, release, nightly, Docker and install docs to Blood `0.0.22`.
+- Update checks now compare semantic versions, so carrying an unreleased newer version does not suggest downgrading.
+- Re-verified full test suite and refreshed benchmark results on Blood `0.0.22`.
+
 ## 0.1.0 — initial public Blood port
 
 - Native Blood implementation of Sherlock 0.16.2 workflows with 596-target embedded manifest.

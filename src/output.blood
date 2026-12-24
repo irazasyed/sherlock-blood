@@ -93,7 +93,7 @@ pub fn notify_progress(
     } else {
         line.push("\r\x1b[2K")
     }
-    if done == 0u64 || elapsed_ms == 0u64 {
+    if done == 0u64 {
         line.push("  Starting scan...")
     } else {
         line.push("  Scanning ")
@@ -102,10 +102,13 @@ pub fn notify_progress(
         line.push_u64(total)
         line.push(" · ")
         line.push_u64(found)
-        line.push(" found · ETA ")
-        let eta_s = (total - done) * elapsed_ms / done / 1000u64
-        line.push_u64(eta_s)
-        line.push("s")
+        line.push(" found")
+        if elapsed_ms > 0u64 {
+            line.push(" · ETA ")
+            let eta_s = (total - done) * elapsed_ms / done / 1000u64
+            line.push_u64(eta_s)
+            line.push("s")
+        }
     }
     let _ = try {
         std.sys.Stdio.write_err_bytes(line)?

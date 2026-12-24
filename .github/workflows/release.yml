@@ -33,7 +33,7 @@ jobs:
 
       - name: Install Blood
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.20
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Build binary

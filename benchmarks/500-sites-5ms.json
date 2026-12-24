@@ -8,38 +8,38 @@
   },
   "version": {
     "blood": {
-      "median_ms": 5.31,
-      "mean_ms": 5.46,
-      "min_ms": 5.05,
-      "max_ms": 6.01,
+      "median_ms": 5.18,
+      "mean_ms": 5.17,
+      "min_ms": 4.84,
+      "max_ms": 5.46,
       "runs": 7
     },
     "upstream": {
-      "median_ms": 685.47,
-      "mean_ms": 693.33,
-      "min_ms": 672.99,
-      "max_ms": 724.35,
+      "median_ms": 682.62,
+      "mean_ms": 683.43,
+      "min_ms": 676.24,
+      "max_ms": 693.83,
       "runs": 7
     }
   },
   "scan": {
     "blood": {
-      "median_ms": 97.03,
-      "mean_ms": 96.58,
-      "min_ms": 94.74,
-      "max_ms": 97.6,
+      "median_ms": 97.42,
+      "mean_ms": 97.64,
+      "min_ms": 96.76,
+      "max_ms": 98.97,
       "runs": 7
     },
     "upstream": {
-      "median_ms": 937.91,
-      "mean_ms": 952.46,
-      "min_ms": 925.14,
-      "max_ms": 1017.12,
+      "median_ms": 928.85,
+      "mean_ms": 927.92,
+      "min_ms": 917.45,
+      "max_ms": 941.63,
       "runs": 7
     }
   },
   "summary": {
-    "version_speedup": 129.09,
-    "scan_speedup_total": 9.67
+    "version_speedup": 131.78,
+    "scan_speedup_total": 9.53
   }
 }

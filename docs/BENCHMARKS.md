@@ -10,7 +10,7 @@ upstream Python Sherlock. Summary numbers are highlighted in the main
 | --- | --- |
 | Machine | Apple M1 (arm64) |
 | OS | macOS 27.2.1 (build 26B131) |
-| Blood compiler | `0.0.20` (`#9858feae`) |
+| Blood compiler | `0.0.22` (`#609f4152`) |
 | Upstream Python | `3.14.10` in a fresh `uv` venv |
 | Upstream Sherlock | commit `d8fff1a` (`0.16.2`) |
 
@@ -50,24 +50,24 @@ Raw JSON: [`benchmarks/100-sites-0ms.json`](../benchmarks/100-sites-0ms.json),
 
 | Metric | Blood | Upstream Python | Speedup |
 | --- | ---: | ---: | ---: |
-| Cold start (`--version`) | 5.36 ms | 714.70 ms | 133.34x |
-| Full scan + print | 21.96 ms | 775.07 ms | 35.29x |
+| Cold start (`--version`) | 5.04 ms | 682.05 ms | 135.33x |
+| Full scan + print | 21.49 ms | 735.68 ms | 34.23x |
 
 ### 100 sites, 5 ms server delay — median of 9 runs
 
 | Metric | Blood | Upstream Python | Speedup |
 | --- | ---: | ---: | ---: |
-| Cold start (`--version`) | 4.98 ms | 752.06 ms | 151.02x |
-| Full scan + print | 31.87 ms | 804.47 ms | 25.24x |
+| Cold start (`--version`) | 5.09 ms | 683.05 ms | 134.19x |
+| Full scan + print | 30.75 ms | 739.86 ms | 24.06x |
 
 ### 500 sites, 5 ms server delay — median of 7 runs
 
 | Metric | Blood | Upstream Python | Speedup |
 | --- | ---: | ---: | ---: |
-| Cold start (`--version`) | 5.31 ms | 685.47 ms | 129.09x |
-| Full scan + print | 97.03 ms | 937.91 ms | 9.67x |
+| Cold start (`--version`) | 5.18 ms | 682.62 ms | 131.78x |
+| Full scan + print | 97.42 ms | 928.85 ms | 9.53x |
 
-The range in the README cold-start row (`5.0–5.4 ms` vs `685–752 ms`, `129–151x`)
+The range in the README cold-start row (`5.0–5.2 ms` vs `682–683 ms`, `131–135x`)
 comes from medians across these three runs.
 
 ## Why Blood is faster here

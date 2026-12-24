@@ -6,7 +6,7 @@ priv fn add_update_route() needs { http.ClientStubCtrl } {
         http.Method.Get,
         http.StubMatch.Url { url: sherlock.sources.LATEST_RELEASE_URL },
         200u16,
-        r#"{"tag_name":"v0.1.0","html_url":"https://example.test"}"#,
+        r#"{"tag_name":"v0.1.1","html_url":"https://example.test"}"#,
     ))
 }
 
@@ -22,7 +22,7 @@ test "version and help exit zero without touching the network" {
         std.tasks.PoolTasks,
     } {
         assert run(["--version"]) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "Sherlock v0.1.0\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "Sherlock v0.1.1\n"
         std.sys.Stdio.Capture.clear_stdout()
         assert run(["--help"]) == 0u8
         let help = std.sys.Stdio.Capture.stdout_text()?

@@ -6,7 +6,7 @@ project, so clear, focused changes and test evidence are especially valuable.
 ## Development setup
 
 Prerequisites:
-- Blood `0.0.20` (`$HOME/.blood/bin` on PATH)
+- Blood `0.0.22` (`$HOME/.blood/bin` on PATH)
 - Clang 16+
 - macOS 15+ arm64, Linux x86-64-v3, or Linux arm64
 

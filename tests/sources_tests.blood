@@ -123,7 +123,7 @@ test "update notice compares release tag to port version" {
             r#"{"tag_name":"v9.9.9","html_url":"https://example.test/rel"}"#,
         ))
         let notice = update_notice()
-        assert notice.contains("Update available! 0.1.0 --> 9.9.9")
+        assert notice.contains("Update available! 0.1.1 --> 9.9.9")
         assert notice.contains("https://example.test/rel")
     }
 }
@@ -288,5 +288,20 @@ test "manifest cache avoids repeat remote fetch" {
         assert second.sites.len() == 1u64
         assert second.sites[0u64].name == "Cached"
         assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "update notice ignores older or equal release tags" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Stdio.Null,
+    } {
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: LATEST_RELEASE_URL },
+            200u16,
+            r#"{"tag_name":"v0.1.0","html_url":"https://example.test/old"}"#,
+        ))
+        assert update_notice() == ""
     }
 }

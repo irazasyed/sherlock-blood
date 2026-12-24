@@ -35,7 +35,7 @@ young systems language with a zero-runtime, ownership-checked model.
 
 **Why it stands out**
 
-- **Fast by design** — ~5 ms cold start, no interpreter boot; ~22–32 ms for a 100-site
+- **Fast by design** — ~5 ms cold start, no interpreter boot; ~21–31 ms for a 100-site
   local scan and ~97 ms for 500 sites.
 - **Live results, not batch waits** — a bounded worker pool prints every site the moment
   it finishes, with live progress + ETA counters on by default (and a dashboard mode).
@@ -50,7 +50,7 @@ young systems language with a zero-runtime, ownership-checked model.
   `--doctor`, `--check-sites`, CI exit-code policies, and graceful Ctrl-C partial runs.
 
 > [!WARNING]
-> **Experimental project using Blood.** Blood is pre-alpha (`0.0.20`), and its TLS and
+> **Experimental project using Blood.** Blood is pre-alpha (`0.0.22`), and its TLS and
 > cryptography packages are unaudited. This port is intended for experiments, research,
 > and contribution to the Blood ecosystem — not for production security workflows.
 > See [Known limitations](#known-limitations).
@@ -61,7 +61,7 @@ young systems language with a zero-runtime, ownership-checked model.
 | --- | --- | --- |
 | Runtime | Native Blood binary; no interpreter or runtime deps | Python 3.9+ plus pandas/openpyxl/requests stack |
 | Cold start | **~5 ms** | ~0.7 s |
-| 100-site local scan | **~22–32 ms** | ~775–805 ms |
+| 100-site local scan | **~21–31 ms** | ~736–740 ms |
 | Output timing | **Streams each result in completion order** + progress/dashboard | Prints after ordered future waits; no progress |
 | Manifest | Embedded 596-target snapshot, remote refresh, local/URL/PR sources, `--manifest-cache` | Downloads/bundles data.json each run; local/URL/PR sources |
 | Proxy | HTTP/HTTPS/SOCKS via curl transport, redacted banner | HTTP/HTTPS/SOCKS via requests/PySocks |
@@ -84,13 +84,13 @@ young systems language with a zero-runtime, ownership-checked model.
 | Safety | Path-safe filenames, formula-safe CSV/XLSX, URL host checks | Same baseline protections |
 | Username scheduling | Sites concurrent; usernames sequential | Sites concurrent (20 threads); usernames sequential |
 | Portability | macOS 15+ arm64, Linux x86-64-v3/arm64; Docker image | Cross-platform Python incl. Windows |
-| Maturity | Experimental; Blood `0.0.20` pre-alpha / unaudited TLS | Mature, production-used project |
+| Maturity | Experimental; Blood `0.0.22` pre-alpha / unaudited TLS | Mature, production-used project |
 
 ## Quick start
 
 ### Prerequisites
 
-- **Blood `0.0.20`**
+- **Blood `0.0.22`**
 - **Clang 16 or newer** (`$BLOOD_CC` supported)
 - Supported hosts: macOS 15+ on arm64, Linux x86-64-v3, or Linux arm64
 - Optional: `curl` for proxy / curl transport / system TLS fallback
@@ -100,7 +100,7 @@ No Python runtime is needed for the built binary.
 ### Install Blood
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.20
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version 0.0.22
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
@@ -222,7 +222,7 @@ In an interactive terminal a single compact progress line updates below results:
 | Option | Description |
 | --- | --- |
 | `-h`, `--help` | Show usage/help. |
-| `--version` | Print `Sherlock v0.1.0` (port release; bundled manifest tracks upstream `0.16.2`). |
+| `--version` | Print `Sherlock v0.1.1` (port release; bundled manifest tracks upstream `0.16.2`). |
 | `-v`, `-d`, `--debug`, `--verbose` | Show timing and verbose output. |
 | `--site SITE` | Limit to listed sites (repeatable, case-insensitive, typo suggestions). |
 | `--tag TAG` / `--exclude-tag TAG` | Filter by built-in presets or manifest tags (`coding`, `gaming`, `music`, `video`, `social`, `forums`, `adult`, `all`). |
@@ -385,7 +385,7 @@ responses, or write reports directly without spawning the CLI.
 
 ## Building and testing
 
-Requires Blood `0.0.20` and Clang 16+.
+Requires Blood `0.0.22` and Clang 16+.
 
 ```sh
 blood pkg fetch          # pinned deps from package.lock
@@ -424,19 +424,19 @@ python3 tools/gen_manifest.py   # updates src/manifest.blood (596 targets)
 
 **Fast by default.** The native binary starts in roughly **5 ms** versus about
 **0.7 s** for upstream Python Sherlock, and finishes a local 100-site scan in
-**~22–32 ms** depending on simulated latency. That is **~129–151x faster cold start**
-and **~25–35x faster end-to-end** on 100-site workloads (~10x at 500 sites) below.
+**~21–31 ms** depending on simulated latency. That is **~131–135x faster cold start**
+and **~24–34x faster end-to-end** on 100-site workloads (~10x at 500 sites) below.
 
-Measured on Apple M1 (arm64), macOS 27.2.1, Blood `0.0.20`, Python `3.14.10`, upstream
+Measured on Apple M1 (arm64), macOS 27.2.1, Blood `0.0.22`, Python `3.14.10`, upstream
 Sherlock `d8fff1a` (`0.16.2`). Median end-to-end wall time, local HTTP/1.1 server, remote
 update checks disabled for both tools, exclusions ignored:
 
 | Workload | Blood | Upstream Python | Speedup |
 | --- | ---: | ---: | ---: |
-| Cold start (`--version`) | **5.0–5.4 ms** | 685–752 ms | **129–151x** |
-| 100 sites, 0 ms latency | **22.0 ms** | 775.1 ms | **35.3x** |
-| 100 sites, 5 ms latency | **31.9 ms** | 804.5 ms | **25.2x** |
-| 500 sites, 5 ms latency | **97.0 ms** | 937.9 ms | **9.7x** |
+| Cold start (`--version`) | **5.0–5.2 ms** | 682–683 ms | **131–135x** |
+| 100 sites, 0 ms latency | **21.5 ms** | 735.7 ms | **34.2x** |
+| 100 sites, 5 ms latency | **30.8 ms** | 739.9 ms | **24.1x** |
+| 500 sites, 5 ms latency | **97.4 ms** | 928.9 ms | **9.5x** |
 
 Network-bound live scans converge toward DNS/TLS/network latency; the biggest win is
 instant startup plus local processing far sooner. Full methodology, raw JSON, and
@@ -444,7 +444,7 @@ reproduction commands live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Known limitations
 
-- **Experimental Blood project.** Blood `0.0.20` is pre-alpha; its TLS and crypto
+- **Experimental Blood project.** Blood `0.0.22` is pre-alpha; its TLS and crypto
   libraries are unaudited. Expect API and toolchain changes.
 - **Proxy/curl transport requires `curl`** installed on the system; proxy feature uses
   it for HTTP/HTTPS/SOCKS, system TLS and IPv6. Native transport is IPv4-only and

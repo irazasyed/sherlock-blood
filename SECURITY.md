@@ -2,7 +2,7 @@
 
 ## Project status
 
-Sherlock Blood is an **experimental** port built on Blood `0.0.20`, whose TLS and
+Sherlock Blood is an **experimental** port built on Blood `0.0.22`, whose TLS and
 cryptography packages are pre-alpha and unaudited. Do not treat this project as
 production security software.
 
