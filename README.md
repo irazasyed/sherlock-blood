@@ -6,6 +6,8 @@
 
 # Sherlock · Blood
 
+[![BloodPkg](https://bloodpkg.org/badge/irazasyed/sherlock-blood.svg)](https://bloodpkg.org/pkg/irazasyed/sherlock-blood/)
+
 **Hunt usernames across 596 social networks — at native speed.**
 
 An experimental native port of [Sherlock](https://github.com/sherlock-project/sherlock),
